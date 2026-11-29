@@ -1,5 +1,4 @@
-
-const DB_NAME = 'connect-local';
+ const DB_NAME = 'connect-local';
 const DB_VERSION = 1;
 const STORE_NAME = 'messages';
 
@@ -142,6 +141,25 @@ export async function clearChatHistory(
     for (const message of messages) {
       store.delete(message.id);
     }
+
+    transaction.oncomplete = () => {
+      db.close();
+      resolve();
+    };
+
+    transaction.onerror = () => {
+      db.close();
+      reject(transaction.error);
+    };
+  });
+}
+
+export async function clearAllChatHistory(): Promise<void> {
+  const db = await openDatabase();
+
+  return new Promise((resolve, reject) => {
+    const transaction = db.transaction(STORE_NAME, 'readwrite');
+    transaction.objectStore(STORE_NAME).clear();
 
     transaction.oncomplete = () => {
       db.close();

@@ -1,140 +1,131 @@
-import { supabase } from './supabase';
-import { getCurrentUser, type GenderOption } from './auth';
-import type { PublicProfile } from './profile';
-import type { PresenceStatus } from './presence';
+ import { supabase } from './supabase';
+import type { GenderOption } from './auth';
+import type { PresenceMeta } from './presence';
 
 export type GenderFilterOption = 'all' | 'male' | 'female' | 'other' | 'opposite';
 
-export interface DiscoverableUser extends PublicProfile {
-  presence_status: PresenceStatus;
-  online_at: string | null;
+export interface DiscoverableUser {
+  id: string;
+  username: string;
+  full_name: string;
+  bio?: string | null;
+  avatar_url?: string | null;
+  gender?: GenderOption | string | null;
+  birth_year?: number | null;
+  preferred_language?: string | null;
+  is_online?: boolean | null;
+  last_seen?: string | null;
+  updated_at?: string | null;
 }
 
-export interface DiscoveryQueryOptions {
-  onlineUserIds: string[];
-  presenceMetaByUser?: Record<
-    string,
-    { user_id: string; status: PresenceStatus; online_at: string }
-  >;
-  search?: string;
+export interface FetchDiscoverableUsersOptions {
+  onlineUserIds?: string[];
+  presenceMetaByUser?: Record<string, PresenceMeta>;
   genderFilter?: GenderFilterOption;
   currentUserGender?: GenderOption | null;
+  currentUserId?: string | null;
+  blockedIds?: string[];
   limit?: number;
 }
 
-const PUBLIC_PROFILE_COLUMNS =
-  'id, username, full_name, birth_year, gender, bio, avatar_url, created_at, updated_at';
-
-function resolveOppositeGender(
-  currentGender?: GenderOption | null
-): GenderOption[] | null {
-  if (currentGender === 'male') return ['female'];
-  if (currentGender === 'female') return ['male'];
-  return null;
+function normalizeGender(value: unknown): string {
+  return typeof value === 'string' ? value.trim().toLowerCase() : '';
 }
 
-export async function getBlockedUserIdsForCurrentUser(): Promise<Set<string>> {
-  const user = await getCurrentUser();
-  if (!user) return new Set();
+export function matchesGenderFilter(
+  userGender: GenderOption | string | null | undefined,
+  filter: GenderFilterOption,
+  currentUserGender?: GenderOption | null
+): boolean {
+  if (filter === 'all') return true;
 
-  const { data, error } = await supabase
-    .from('blocked_users')
-    .select('blocker_id, blocked_id')
-    .or(`blocker_id.eq.${user.id},blocked_id.eq.${user.id}`);
+  const target = normalizeGender(userGender);
+  const mine = normalizeGender(currentUserGender);
 
-  if (error) {
-    throw error;
+  if (filter === 'opposite') {
+    if (mine === 'male') return target === 'female';
+    if (mine === 'female') return target === 'male';
+    return target === 'male' || target === 'female';
   }
 
-  const blockedIds = new Set<string>();
-  for (const row of data || []) {
-    if (row.blocker_id === user.id && row.blocked_id) {
-      blockedIds.add(row.blocked_id);
-    }
-    if (row.blocked_id === user.id && row.blocker_id) {
-      blockedIds.add(row.blocker_id);
-    }
-  }
-
-  return blockedIds;
+  return target === filter;
 }
 
 export async function fetchOnlineDiscoverableUsers(
-  options: DiscoveryQueryOptions
+  options: FetchDiscoverableUsersOptions = {}
 ): Promise<DiscoverableUser[]> {
   const {
-    onlineUserIds,
+    onlineUserIds = [],
     presenceMetaByUser = {},
-    search = '',
     genderFilter = 'all',
     currentUserGender = null,
+    currentUserId = null,
+    blockedIds = [],
     limit = 60
   } = options;
 
-  const currentUser = await getCurrentUser();
-  const currentUserId = currentUser?.id ?? null;
+  const onlineSet = new Set(onlineUserIds.filter(Boolean));
+  const blockedSet = new Set(blockedIds.filter(Boolean));
 
-  const candidateIds = Array.from(new Set(onlineUserIds)).filter(
-    (id) => Boolean(id) && id !== currentUserId
-  );
-
-  if (candidateIds.length === 0) {
-    return [];
-  }
-
-  const blockedIds = currentUserId
-    ? await getBlockedUserIdsForCurrentUser()
-    : new Set<string>();
-
-  const allowedIds = candidateIds.filter((id) => !blockedIds.has(id));
-  if (allowedIds.length === 0) {
-    return [];
-  }
+  const { data: authData } = await supabase.auth.getUser();
+  const activeUserId = currentUserId ?? authData?.user?.id ?? null;
 
   let query = supabase
     .from('profiles')
-    .select(PUBLIC_PROFILE_COLUMNS)
-    .in('id', allowedIds.slice(0, Math.max(limit * 2, 60)));
+    .select('*')
+    .order('updated_at', { ascending: false })
+    .limit(Math.max(limit * 2, 60));
 
-  if (genderFilter === 'male' || genderFilter === 'female' || genderFilter === 'other') {
-    query = query.eq('gender', genderFilter);
-  } else if (genderFilter === 'opposite') {
-    const oppositeTargets = resolveOppositeGender(currentUserGender);
-    if (oppositeTargets && oppositeTargets.length > 0) {
-      query = query.in('gender', oppositeTargets);
-    }
+  if (onlineSet.size > 0) {
+    query = query.in('id', Array.from(onlineSet));
   }
 
-  const { data, error } = await query.limit(limit);
+  const { data, error } = await query;
 
   if (error) {
-    throw error;
+    throw new Error(error.message || 'Could not load discoverable users.');
   }
 
-  const normalizedSearch = search.trim().toLowerCase();
+  const rows = (data ?? []) as Array<Record<string, unknown>>;
 
-  const users: DiscoverableUser[] = ((data as PublicProfile[]) || [])
-    .filter((profile) => {
-      if (!normalizedSearch) return true;
-      const nameMatch = profile.full_name?.toLowerCase().includes(normalizedSearch);
-      const userMatch = profile.username?.toLowerCase().includes(normalizedSearch);
-      const bioMatch = profile.bio?.toLowerCase().includes(normalizedSearch);
-      return Boolean(nameMatch || userMatch || bioMatch);
-    })
-    .map((profile) => {
-      const presence = presenceMetaByUser[profile.id];
+  const mapped: DiscoverableUser[] = rows
+    .map((row) => {
+      const id = String(row.id ?? '');
+      const meta = presenceMetaByUser[id];
+      const username =
+        String(row.username ?? meta?.username ?? '').trim() ||
+        `user_${id.slice(0, 6)}`;
+      const fullName =
+        String(
+          row.full_name ?? row.display_name ?? meta?.full_name ?? username
+        ).trim() || username;
+
       return {
-        ...profile,
-        presence_status: presence?.status || 'online',
-        online_at: presence?.online_at || null
+        id,
+        username,
+        full_name: fullName,
+        bio: typeof row.bio === 'string' ? row.bio : null,
+        avatar_url: typeof row.avatar_url === 'string' ? row.avatar_url : null,
+        gender: (row.gender as GenderOption | string | null) ?? null,
+        birth_year:
+          typeof row.birth_year === 'number' ? row.birth_year : null,
+        preferred_language:
+          typeof row.preferred_language === 'string'
+            ? row.preferred_language
+            : null,
+        is_online: onlineSet.size > 0 ? onlineSet.has(id) : Boolean(row.is_online),
+        last_seen: typeof row.last_seen === 'string' ? row.last_seen : null,
+        updated_at: typeof row.updated_at === 'string' ? row.updated_at : null
       };
-    });
+    })
+    .filter((u) => {
+      if (!u.id) return false;
+      if (activeUserId && u.id === activeUserId) return false;
+      if (blockedSet.has(u.id)) return false;
+      if (onlineSet.size > 0 && !onlineSet.has(u.id)) return false;
+      return matchesGenderFilter(u.gender, genderFilter, currentUserGender);
+    })
+    .slice(0, limit);
 
-  users.sort((a, b) => {
-    const timeA = a.online_at ? new Date(a.online_at).getTime() : 0;
-    const timeB = b.online_at ? new Date(b.online_at).getTime() : 0;
-    return timeB - timeA;
-  });
-
-  return users;
+  return mapped;
 }

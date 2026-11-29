@@ -1,4 +1,3 @@
-
 <script lang="ts">
   interface Props {
     open?: boolean;
@@ -46,12 +45,13 @@
       }
     }}
   >
-    <section
+    <div
       class="modal-dialog"
       role="alertdialog"
       aria-modal="true"
       aria-labelledby="modal-title"
       aria-describedby="modal-description"
+      tabindex="-1"
     >
       <div class:danger-icon={variant === 'danger'} class="modal-icon">
         {#if variant === 'danger'}
@@ -118,7 +118,7 @@
           {/if}
         </button>
       </div>
-    </section>
+    </div>
   </div>
 {/if}
 

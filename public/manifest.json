@@ -1,37 +1,26 @@
-
 {
-  "id": "/",
-  "name": "Connect. — Meaningful Conversations",
+  "name": "Connect.",
   "short_name": "Connect.",
-  "description": "A simple and meaningful way to connect with people around the world.",
-  "start_url": "/",
+  "description": "Mobile-first dark glassmorphism social chat and random discovery PWA.",
+  "start_url": "/?source=pwa",
   "scope": "/",
   "display": "standalone",
-  "orientation": "portrait",
-  "background_color": "#f7f8fc",
-  "theme_color": "#080d18",
-  "categories": [
-    "social",
-    "communication"
-  ],
+  "orientation": "portrait-primary",
+  "background_color": "#080d1b",
+  "theme_color": "#080d1b",
+  "categories": ["social", "communication"],
   "icons": [
     {
-      "src": "/icon-192.png",
+      "src": "/icons/icon-192.png",
       "sizes": "192x192",
       "type": "image/png",
       "purpose": "any"
     },
     {
-      "src": "/icon-512.png",
+      "src": "/icons/icon-512.png",
       "sizes": "512x512",
       "type": "image/png",
-      "purpose": "any"
-    },
-    {
-      "src": "/icon-512.png",
-      "sizes": "512x512",
-      "type": "image/png",
-      "purpose": "maskable"
+      "purpose": "any maskable"
     }
   ]
 }

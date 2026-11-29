@@ -1,4 +1,3 @@
-
 <script lang="ts">
   import { onMount } from 'svelte';
 
@@ -48,13 +47,14 @@
     | 'settings';
 
   type Theme = 'light' | 'dark';
+  type NoticeType = 'error' | 'success' | 'info';
 
   let screen = $state<Screen>('onboarding');
   let slide = $state(0);
 
   let dark = $state(false);
   let notice = $state('');
-  let noticeType = $state<'error' | 'success' | 'info'>('info');
+  let noticeType = $state<NoticeType>('info');
 
   let passwordVisible = $state(false);
   let acceptedTerms = $state(false);
@@ -86,6 +86,7 @@
 
   let presenceCleanup: (() => void) | null = null;
   let presenceUserId = '';
+  let sessionEpoch = 0;
 
   const theme = $derived<Theme>(dark ? 'dark' : 'light');
 
@@ -118,26 +119,21 @@
 
   onMount(() => {
     const completed = localStorage.getItem('welcome_completed');
-
     screen = completed ? 'welcome' : 'onboarding';
 
     dark = localStorage.getItem('app_theme') === 'dark';
 
     const savedLanguage = localStorage.getItem('target_language');
-
     if (savedLanguage) {
       targetLanguage = savedLanguage as TranslationLanguage;
     }
 
     applyTheme();
 
-    const subscription = onAuthStateChange((event, session) => {
+    const { data } = onAuthStateChange((event, session) => {
       if (session?.user) {
         window.setTimeout(() => {
-          void activateSession(
-            session.user.id,
-            session.user.email || ''
-          );
+          void activateSession(session.user.id, session.user.email || '');
         }, 0);
       } else if (event === 'SIGNED_OUT') {
         window.setTimeout(() => {
@@ -149,10 +145,7 @@
     getCurrentSession()
       .then((session) => {
         if (session?.user) {
-          void activateSession(
-            session.user.id,
-            session.user.email || ''
-          );
+          void activateSession(session.user.id, session.user.email || '');
         }
       })
       .catch(() => {
@@ -163,43 +156,26 @@
       });
 
     return () => {
-      subscription.unsubscribe();
-
-      if (presenceCleanup) {
-        presenceCleanup();
-        presenceCleanup = null;
-      }
-
-      void stopPresence();
+      data?.subscription?.unsubscribe();
+      cleanupPresence();
     };
   });
 
   function applyTheme() {
     if (typeof document !== 'undefined') {
-      document.documentElement.dataset.theme =
-        dark ? 'dark' : 'light';
+      document.documentElement.dataset.theme = dark ? 'dark' : 'light';
     }
   }
 
   function toggleTheme() {
     dark = !dark;
-
-    localStorage.setItem(
-      'app_theme',
-      dark ? 'dark' : 'light'
-    );
-
+    localStorage.setItem('app_theme', dark ? 'dark' : 'light');
     applyTheme();
   }
 
   function changeTheme(value: Theme) {
     dark = value === 'dark';
-
-    localStorage.setItem(
-      'app_theme',
-      dark ? 'dark' : 'light'
-    );
-
+    localStorage.setItem('app_theme', dark ? 'dark' : 'light');
     applyTheme();
   }
 
@@ -208,10 +184,7 @@
     localStorage.setItem('target_language', value);
   }
 
-  function showNotice(
-    message: string,
-    type: 'error' | 'success' | 'info' = 'info'
-  ) {
+  function showNotice(message: string, type: NoticeType = 'info') {
     notice = message;
     noticeType = type;
   }
@@ -220,10 +193,17 @@
     notice = '';
   }
 
-  async function activateSession(
-    userId: string,
-    email: string
-  ) {
+  function cleanupPresence() {
+    if (presenceCleanup) {
+      presenceCleanup();
+      presenceCleanup = null;
+    }
+    presenceUserId = '';
+  }
+
+  async function activateSession(userId: string, email: string) {
+    const currentEpoch = ++sessionEpoch;
+
     currentUserId = userId;
     currentEmail = email;
     screen = 'home';
@@ -233,11 +213,7 @@
       return;
     }
 
-    if (presenceCleanup) {
-      presenceCleanup();
-      presenceCleanup = null;
-    }
-
+    cleanupPresence();
     presenceUserId = userId;
 
     try {
@@ -248,21 +224,30 @@
         .maybeSingle();
 
       if (error) throw error;
+      if (currentEpoch !== sessionEpoch) return;
 
       currentUsername = profile?.username || 'Member';
       currentGender = profile?.gender || '';
 
-      presenceCleanup = await startPresence(
+      const cleanup = await startPresence(
         currentUsername,
         currentGender,
         (users) => {
+          if (currentEpoch !== sessionEpoch) return;
           onlineUsers = users;
-          void refreshHomeUsers();
+          void refreshHomeUsers(currentEpoch);
         }
       );
-    } catch (error) {
-      console.error('Presence initialization failed:', error);
 
+      if (currentEpoch !== sessionEpoch) {
+        cleanup();
+        return;
+      }
+
+      presenceCleanup = cleanup;
+    } catch (error) {
+      if (currentEpoch !== sessionEpoch) return;
+      console.error('Presence initialization failed:', error);
       showNotice(
         'You are signed in, but online status could not be started.',
         'error'
@@ -271,14 +256,10 @@
   }
 
   async function clearSession() {
-    if (presenceCleanup) {
-      presenceCleanup();
-      presenceCleanup = null;
-    }
-
+    sessionEpoch += 1;
+    cleanupPresence();
     await stopPresence();
 
-    presenceUserId = '';
     currentUserId = '';
     currentEmail = '';
     currentUsername = '';
@@ -292,14 +273,19 @@
     notice = '';
   }
 
-  async function refreshHomeUsers() {
+  async function refreshHomeUsers(expectedEpoch = sessionEpoch) {
     if (!currentUserId || !onlineUsers.length) {
-      homeUsers = [];
+      if (expectedEpoch === sessionEpoch) {
+        homeUsers = [];
+      }
       return;
     }
 
     try {
-      homeUsers = await findMatches(onlineUsers, 'all');
+      const matches = await findMatches(onlineUsers, 'all');
+      if (expectedEpoch === sessionEpoch) {
+        homeUsers = matches;
+      }
     } catch (error) {
       console.error('Could not refresh online users:', error);
     }
@@ -325,7 +311,6 @@
 
     if (tab === 'settings') {
       screen = 'settings';
-      return;
     }
   }
 
@@ -338,7 +323,6 @@
   async function handleBlock(user: MatchUser) {
     try {
       await blockUser(user.user_id);
-
       showNotice('User blocked successfully.', 'success');
 
       if (activeChat?.user_id === user.user_id) {
@@ -390,9 +374,7 @@
   }
 
   function getErrorMessage(error: unknown) {
-    const message =
-      error instanceof Error ? error.message : String(error);
-
+    const message = error instanceof Error ? error.message : String(error);
     const lower = message.toLowerCase();
 
     if (lower.includes('invalid login credentials')) {
@@ -428,14 +410,11 @@
 
   async function submitLogin(event: SubmitEvent) {
     event.preventDefault();
-
     if (loading) return;
 
-    if (!loginEmail.trim() || !loginPassword) {
-      showNotice(
-        'Please enter your email address and password.',
-        'error'
-      );
+    const cleanEmail = loginEmail.trim();
+    if (!cleanEmail || !loginPassword) {
+      showNotice('Please enter your email address and password.', 'error');
       return;
     }
 
@@ -443,13 +422,10 @@
     clearNotice();
 
     try {
-      const result = await signIn(loginEmail, loginPassword);
+      const result = await signIn(cleanEmail, loginPassword);
 
       if (result.user) {
-        await activateSession(
-          result.user.id,
-          result.user.email || ''
-        );
+        await activateSession(result.user.id, result.user.email || cleanEmail);
       }
     } catch (error) {
       showNotice(getErrorMessage(error), 'error');
@@ -460,16 +436,18 @@
 
   async function submitSignup(event: SubmitEvent) {
     event.preventDefault();
-
     if (loading) return;
 
+    const cleanName = fullName.trim();
+    const cleanUsername = username.trim().toLowerCase();
+    const cleanEmail = signupEmail.trim();
     const year = Number(birthYear);
     const currentYear = new Date().getFullYear();
 
     if (
-      !fullName.trim() ||
-      !username.trim() ||
-      !signupEmail.trim() ||
+      !cleanName ||
+      !cleanUsername ||
+      !cleanEmail ||
       !signupPassword ||
       !confirmPassword ||
       !birthYear
@@ -478,7 +456,7 @@
       return;
     }
 
-    if (!/^[a-zA-Z0-9_]{3,20}$/.test(username.trim())) {
+    if (!/^[a-z0-9_]{3,20}$/.test(cleanUsername)) {
       showNotice(
         'Username must be 3–20 characters and use only English letters, numbers, and underscores.',
         'error'
@@ -486,11 +464,7 @@
       return;
     }
 
-    if (
-      !Number.isInteger(year) ||
-      year < 1900 ||
-      year > currentYear - 18
-    ) {
+    if (!Number.isInteger(year) || year < 1900 || year > currentYear - 18) {
       showNotice(
         'You must be at least 18 years old and enter a valid birth year.',
         'error'
@@ -499,10 +473,7 @@
     }
 
     if (signupPassword.length < 8) {
-      showNotice(
-        'Password must be at least 8 characters long.',
-        'error'
-      );
+      showNotice('Password must be at least 8 characters long.', 'error');
       return;
     }
 
@@ -524,23 +495,19 @@
 
     try {
       const result = await signUp({
-        fullName: fullName.trim(),
-        username: username.trim(),
+        fullName: cleanName,
+        username: cleanUsername,
         birthYear: year,
         gender: gender || undefined,
-        email: signupEmail.trim(),
+        email: cleanEmail,
         password: signupPassword
       });
 
       if (result.session && result.user) {
-        await activateSession(
-          result.user.id,
-          result.user.email || signupEmail
-        );
+        await activateSession(result.user.id, result.user.email || cleanEmail);
       } else {
-        loginEmail = signupEmail;
+        loginEmail = cleanEmail;
         loginPassword = '';
-
         screen = 'login';
 
         showNotice(
@@ -557,10 +524,10 @@
 
   async function submitForgot(event: SubmitEvent) {
     event.preventDefault();
-
     if (loading) return;
 
-    if (!forgotEmail.trim()) {
+    const cleanEmail = forgotEmail.trim();
+    if (!cleanEmail) {
       showNotice('Please enter your email address.', 'error');
       return;
     }
@@ -569,8 +536,7 @@
     clearNotice();
 
     try {
-      await resetPassword(forgotEmail);
-
+      await resetPassword(cleanEmail);
       showNotice(
         'If an account exists for this email, a password recovery link will be sent. Please check your inbox.',
         'success'
@@ -609,10 +575,8 @@
 </svelte:head>
 
 <div class:dark class="app-shell">
-
   {#if screen === 'onboarding'}
     <main class="auth-page onboarding-page">
-
       <div class="brand">
         <span class="brand-mark">C.</span>
         <span>Connect.</span>
@@ -643,33 +607,31 @@
               type="button"
               class:active={slide === index}
               aria-label={`Go to slide ${index + 1}`}
-              onclick={() => slide = index}
+              onclick={() => (slide = index)}
             ></button>
           {/each}
         </div>
 
-        <button class="primary-button" onclick={nextSlide}>
+        <button type="button" class="primary-button" onclick={nextSlide}>
           {slide === slides.length - 1 ? 'Get started' : 'Continue'}
           <span>→</span>
         </button>
 
-        <button class="text-button" onclick={finishOnboarding}>
+        <button type="button" class="text-button" onclick={finishOnboarding}>
           Skip introduction
         </button>
       </div>
-
     </main>
 
   {:else if screen === 'welcome'}
     <main class="auth-page welcome-page">
-
       <div class="welcome-top">
         <div class="brand">
           <span class="brand-mark">C.</span>
           <span>Connect.</span>
         </div>
 
-        <button class="theme-button" onclick={toggleTheme}>
+        <button type="button" class="theme-button" onclick={toggleTheme}>
           {dark ? '☀' : '☾'}
         </button>
       </div>
@@ -693,17 +655,16 @@
         </p>
 
         <div class="welcome-actions">
-          <button class="primary-button" onclick={showSignup}>
+          <button type="button" class="primary-button" onclick={showSignup}>
             Create an account
             <span>→</span>
           </button>
 
-          <button class="secondary-button" onclick={showLogin}>
+          <button type="button" class="secondary-button" onclick={showLogin}>
             I already have an account
           </button>
         </div>
 
-        <!-- PWA INSTALL PROMPT -->
         <div class="install-area">
           <InstallPrompt />
         </div>
@@ -712,14 +673,12 @@
       <p class="welcome-footer">
         A quieter space for meaningful conversations.
       </p>
-
     </main>
 
   {:else if screen === 'login'}
     <main class="auth-page form-page">
-
       <div class="form-top">
-        <button class="back-button" onclick={() => screen = 'welcome'}>
+        <button type="button" class="back-button" onclick={() => (screen = 'welcome')}>
           ←
         </button>
 
@@ -728,7 +687,7 @@
           <span>Connect.</span>
         </div>
 
-        <button class="theme-button" onclick={toggleTheme}>
+        <button type="button" class="theme-button" onclick={toggleTheme}>
           {dark ? '☀' : '☾'}
         </button>
       </div>
@@ -770,7 +729,7 @@
 
             <button
               type="button"
-              onclick={() => passwordVisible = !passwordVisible}
+              onclick={() => (passwordVisible = !passwordVisible)}
             >
               {passwordVisible ? 'Hide' : 'Show'}
             </button>
@@ -782,7 +741,7 @@
             </button>
           </div>
 
-          <button class="primary-button submit-button" disabled={loading}>
+          <button type="submit" class="primary-button submit-button" disabled={loading}>
             {loading ? 'Signing in...' : 'Sign in'}
             {#if !loading}<span>→</span>{/if}
           </button>
@@ -790,7 +749,7 @@
 
         <div class="form-switch">
           Don't have an account?
-          <button class="inline-link" onclick={showSignup}>
+          <button type="button" class="inline-link" onclick={showSignup}>
             Create one
           </button>
         </div>
@@ -799,14 +758,12 @@
       <p class="auth-legal">
         By continuing, you agree to use Connect. respectfully.
       </p>
-
     </main>
 
   {:else if screen === 'signup'}
     <main class="auth-page form-page">
-
       <div class="form-top">
-        <button class="back-button" onclick={() => screen = 'welcome'}>
+        <button type="button" class="back-button" onclick={() => (screen = 'welcome')}>
           ←
         </button>
 
@@ -815,7 +772,7 @@
           <span>Connect.</span>
         </div>
 
-        <button class="theme-button" onclick={toggleTheme}>
+        <button type="button" class="theme-button" onclick={toggleTheme}>
           {dark ? '☀' : '☾'}
         </button>
       </div>
@@ -922,7 +879,7 @@
             </span>
           </label>
 
-          <button class="primary-button submit-button" disabled={loading}>
+          <button type="submit" class="primary-button submit-button" disabled={loading}>
             {loading ? 'Creating account...' : 'Create account'}
             {#if !loading}<span>→</span>{/if}
           </button>
@@ -930,19 +887,17 @@
 
         <div class="form-switch">
           Already have an account?
-          <button class="inline-link" onclick={showLogin}>
+          <button type="button" class="inline-link" onclick={showLogin}>
             Sign in
           </button>
         </div>
       </section>
-
     </main>
 
   {:else if screen === 'forgot'}
     <main class="auth-page form-page">
-
       <div class="form-top">
-        <button class="back-button" onclick={showLogin}>
+        <button type="button" class="back-button" onclick={showLogin}>
           ←
         </button>
 
@@ -951,7 +906,7 @@
           <span>Connect.</span>
         </div>
 
-        <button class="theme-button" onclick={toggleTheme}>
+        <button type="button" class="theme-button" onclick={toggleTheme}>
           {dark ? '☀' : '☾'}
         </button>
       </div>
@@ -980,7 +935,7 @@
             required
           />
 
-          <button class="primary-button submit-button" disabled={loading}>
+          <button type="submit" class="primary-button submit-button" disabled={loading}>
             {loading ? 'Sending...' : 'Send recovery link'}
             {#if !loading}<span>→</span>{/if}
           </button>
@@ -988,12 +943,11 @@
 
         <div class="form-switch">
           Remember your password?
-          <button class="inline-link" onclick={showLogin}>
+          <button type="button" class="inline-link" onclick={showLogin}>
             Sign in
           </button>
         </div>
       </section>
-
     </main>
 
   {:else if screen === 'home'}
@@ -1027,7 +981,7 @@
       )}
       theme={theme}
       targetLanguage={targetLanguage}
-      onBack={() => screen = 'discover'}
+      onBack={() => (screen = 'discover')}
       onBlocked={handleChatBlocked}
       onToggleTheme={toggleTheme}
     />
@@ -1050,7 +1004,6 @@
       onNavigate={navigate}
       onSignOut={handleSignOut}
     />
-
   {/if}
 
   {#if notice && (
@@ -1062,10 +1015,9 @@
   )}
     <div class:success={noticeType === 'success'} class="global-notice" role="status">
       <span>{notice}</span>
-      <button onclick={clearNotice} aria-label="Dismiss">×</button>
+      <button type="button" onclick={clearNotice} aria-label="Dismiss">×</button>
     </div>
   {/if}
-
 </div>
 
 <style>
@@ -1109,7 +1061,7 @@
     min-height: 100vh;
     background: var(--background);
     color: var(--text);
-    transition: background .2s ease, color .2s ease;
+    transition: background 0.2s ease, color 0.2s ease;
   }
 
   .app-shell.dark {
@@ -1143,7 +1095,7 @@
     gap: 9px;
     font-size: 16px;
     font-weight: 850;
-    letter-spacing: -.5px;
+    letter-spacing: -0.5px;
   }
 
   .brand-mark {
@@ -1225,7 +1177,7 @@
   }
 
   .primary-button:disabled {
-    opacity: .6;
+    opacity: 0.6;
     cursor: not-allowed;
   }
 
@@ -1271,7 +1223,7 @@
     width: 175px;
     height: 175px;
     border-style: dashed;
-    opacity: .8;
+    opacity: 0.8;
   }
 
   .visual-core {
@@ -1437,7 +1389,7 @@
     height: 8px;
     border-radius: 50%;
     background: var(--accent);
-    opacity: .55;
+    opacity: 0.55;
   }
 
   .dot-a {
@@ -1690,3 +1642,6 @@
     }
   }
 </style>
+
+
+ 

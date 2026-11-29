@@ -1,193 +1,184 @@
+ import { supabase } from './supabase';
+import { getCurrentUser, type GenderOption } from './auth';
+import type { PublicProfile } from './profile';
+import type { PresenceStatus } from './presence';
+import {
+  getBlockedUserIdsForCurrentUser,
+  type GenderFilterOption
+} from './discovery';
 
-import { supabase } from './supabase';
-import type { OnlineUser } from './presence';
-import { isBlockedBetween } from './blocks';
-
-export type GenderFilter =
-  | 'all'
-  | 'male'
-  | 'female'
-  | 'other'
-  | 'opposite';
-
-export interface MatchUser {
-  user_id: string;
-  username: string;
-  full_name: string;
-  gender: string | null;
-  birth_year: number | null;
-  online_at: string;
+export interface MatchCandidate extends PublicProfile {
+  presence_status: PresenceStatus;
+  online_at: string | null;
 }
 
-async function getCurrentUser() {
-  const { data, error } = await supabase.auth.getUser();
-
-  if (error || !data.user) {
-    throw new Error('Please sign in first.');
-  }
-
-  return data.user;
+export interface FindRandomMatchOptions {
+  onlineUserIds: string[];
+  presenceMetaByUser?: Record<
+    string,
+    { user_id: string; status: PresenceStatus; online_at: string }
+  >;
+  genderFilter?: GenderFilterOption;
+  currentUserGender?: GenderOption | null;
+  excludeUserIds?: string[];
+  signal?: AbortSignal;
 }
 
-// Get current user's gender
-async function getMyGender(): Promise<string | null> {
-  const user = await getCurrentUser();
-
-  const { data, error } = await supabase
-    .from('profiles')
-    .select('gender')
-    .eq('id', user.id)
-    .maybeSingle();
-
-  if (error) throw error;
-
-  return data?.gender || null;
+export interface MatchResult {
+  match: MatchCandidate | null;
+  reason: 'matched' | 'no_online_users' | 'no_matching_filter' | 'cancelled';
 }
 
-// Check gender filter
-function matchesGender(
-  myGender: string | null,
-  targetGender: string | null,
-  filter: GenderFilter
-): boolean {
-  if (filter === 'all') return true;
+const PUBLIC_PROFILE_COLUMNS =
+  'id, username, full_name, birth_year, gender, bio, avatar_url, created_at, updated_at';
 
-  if (!targetGender) return false;
+const RECENT_MATCH_STORAGE_KEY = 'connect_recent_matches_v1';
+const MAX_RECENT_MATCHES = 15;
 
-  if (filter === 'male') {
-    return targetGender === 'male';
-  }
-
-  if (filter === 'female') {
-    return targetGender === 'female';
-  }
-
-  if (filter === 'other') {
-    return targetGender === 'other';
-  }
-
-  if (filter === 'opposite') {
-    if (myGender === 'male') return targetGender === 'female';
-    if (myGender === 'female') return targetGender === 'male';
-
-    return false;
-  }
-
-  return false;
+function resolveOppositeGenders(
+  currentGender?: GenderOption | null
+): GenderOption[] | null {
+  if (currentGender === 'male') return ['female'];
+  if (currentGender === 'female') return ['male'];
+  return null;
 }
 
-// Find online users
-export async function findMatches(
-  onlineUsers: OnlineUser[],
-  filter: GenderFilter = 'all'
-): Promise<MatchUser[]> {
-  const user = await getCurrentUser();
+export function getRecentMatchedUserIds(): string[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.sessionStorage.getItem(RECENT_MATCH_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((id) => typeof id === 'string') : [];
+  } catch {
+    return [];
+  }
+}
 
-  if (!onlineUsers.length) return [];
+export function recordMatchedUserId(userId: string): void {
+  if (typeof window === 'undefined' || !userId) return;
+  try {
+    const current = getRecentMatchedUserIds().filter((id) => id !== userId);
+    current.unshift(userId);
+    window.sessionStorage.setItem(
+      RECENT_MATCH_STORAGE_KEY,
+      JSON.stringify(current.slice(0, MAX_RECENT_MATCHES))
+    );
+  } catch {
+    // Ignore storage quota or private mode issues
+  }
+}
 
-  const myGender = await getMyGender();
+export function clearRecentMatchedUsers(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.sessionStorage.removeItem(RECENT_MATCH_STORAGE_KEY);
+  } catch {
+    // Ignore
+  }
+}
 
-  const onlineIds = [
-    ...new Set(
-      onlineUsers
-        .map(item => item.user_id)
-        .filter(id => id && id !== user.id)
-    )
-  ];
+export async function findRandomMatch(
+  options: FindRandomMatchOptions
+): Promise<MatchResult> {
+  const {
+    onlineUserIds,
+    presenceMetaByUser = {},
+    genderFilter = 'all',
+    currentUserGender = null,
+    excludeUserIds = [],
+    signal
+  } = options;
 
-  if (!onlineIds.length) return [];
+  if (signal?.aborted) {
+    return { match: null, reason: 'cancelled' };
+  }
 
-  const { data: profiles, error } = await supabase
-    .from('profiles')
-    .select('id, username, full_name, gender, birth_year')
-    .in('id', onlineIds);
+  const currentUser = await getCurrentUser();
+  const currentUserId = currentUser?.id ?? null;
 
-  if (error) throw error;
+  const recentIds = getRecentMatchedUserIds();
+  const excludedSet = new Set<string>([
+    ...excludeUserIds,
+    ...recentIds,
+    ...(currentUserId ? [currentUserId] : [])
+  ]);
 
-  const onlineMap = new Map(
-    onlineUsers.map(item => [item.user_id, item])
+  const baseOnlineIds = Array.from(new Set(onlineUserIds)).filter(
+    (id) => Boolean(id) && id !== currentUserId
   );
 
-  const results: MatchUser[] = [];
-
-  for (const profile of profiles || []) {
-    if (
-      !matchesGender(
-        myGender,
-        profile.gender,
-        filter
-      )
-    ) {
-      continue;
-    }
-
-    const blocked = await isBlockedBetween(profile.id);
-
-    if (blocked) continue;
-
-    const presence = onlineMap.get(profile.id);
-
-    if (!presence) continue;
-
-    results.push({
-      user_id: profile.id,
-      username: profile.username,
-      full_name: profile.full_name,
-      gender: profile.gender,
-      birth_year: profile.birth_year,
-      online_at: presence.online_at
-    });
+  if (baseOnlineIds.length === 0) {
+    return { match: null, reason: 'no_online_users' };
   }
 
-  return results;
-}
+  const blockedIds = currentUserId
+    ? await getBlockedUserIdsForCurrentUser()
+    : new Set<string>();
 
-// Select a random matching user
-export async function findRandomMatch(
-  onlineUsers: OnlineUser[],
-  filter: GenderFilter = 'all'
-): Promise<MatchUser | null> {
-  const matches = await findMatches(onlineUsers, filter);
+  if (signal?.aborted) {
+    return { match: null, reason: 'cancelled' };
+  }
 
-  if (!matches.length) return null;
+  const eligibleIds = baseOnlineIds.filter(
+    (id) => !blockedIds.has(id) && !excludedSet.has(id)
+  );
 
-  const index = Math.floor(Math.random() * matches.length);
+  // If all eligible online users were already in recent/excluded list, allow fallback excluding only self & blocked
+  const candidatePoolIds =
+    eligibleIds.length > 0
+      ? eligibleIds
+      : baseOnlineIds.filter((id) => !blockedIds.has(id));
 
-  return matches[index];
-}
+  if (candidatePoolIds.length === 0) {
+    return { match: null, reason: 'no_online_users' };
+  }
 
-// Get saved gender preference
-export async function getGenderPreference(): Promise<GenderFilter> {
-  const user = await getCurrentUser();
+  let query = supabase
+    .from('profiles')
+    .select(PUBLIC_PROFILE_COLUMNS)
+    .in('id', candidatePoolIds);
 
-  const { data, error } = await supabase
-    .from('user_preferences')
-    .select('gender_filter')
-    .eq('user_id', user.id)
-    .maybeSingle();
+  if (
+    genderFilter === 'male' ||
+    genderFilter === 'female' ||
+    genderFilter === 'other'
+  ) {
+    query = query.eq('gender', genderFilter);
+  } else if (genderFilter === 'opposite') {
+    const oppositeTargets = resolveOppositeGenders(currentUserGender);
+    if (oppositeTargets && oppositeTargets.length > 0) {
+      query = query.in('gender', oppositeTargets);
+    }
+  }
 
-  if (error) throw error;
+  const { data, error } = await query;
 
-  return (data?.gender_filter || 'all') as GenderFilter;
-}
+  if (error) {
+    throw error;
+  }
 
-// Save gender preference
-export async function saveGenderPreference(
-  filter: GenderFilter
-): Promise<void> {
-  const user = await getCurrentUser();
+  if (signal?.aborted) {
+    return { match: null, reason: 'cancelled' };
+  }
 
-  const { error } = await supabase
-    .from('user_preferences')
-    .upsert(
-      {
-        user_id: user.id,
-        gender_filter: filter
-      },
-      {
-        onConflict: 'user_id'
-      }
-    );
+  const profiles = (data as PublicProfile[]) || [];
+  if (profiles.length === 0) {
+    return { match: null, reason: 'no_matching_filter' };
+  }
 
-  if (error) throw error;
+  const randomIndex = Math.floor(Math.random() * profiles.length);
+  const chosen = profiles[randomIndex];
+  const presence = presenceMetaByUser[chosen.id];
+
+  recordMatchedUserId(chosen.id);
+
+  return {
+    match: {
+      ...chosen,
+      presence_status: presence?.status || 'online',
+      online_at: presence?.online_at || null
+    },
+    reason: 'matched'
+  };
 }

@@ -1,4 +1,3 @@
-
 <script lang="ts">
   import { onMount, tick } from 'svelte';
 
@@ -58,7 +57,7 @@
   let showClearModal = $state(false);
   let scrollContainer: HTMLDivElement;
 
-  let currentUserId = '';
+  let currentUserId = $state('');
 
   const displayName = $derived(fullName || username);
 

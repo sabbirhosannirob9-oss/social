@@ -1,4 +1,3 @@
-
 <script lang="ts">
   import { onMount } from 'svelte';
 
@@ -46,7 +45,11 @@
   }: Props = $props();
 
   let genderFilter = $state<GenderFilter>('all');
-  let language = $state<TranslationLanguage>(targetLanguage);
+  let language = $state<TranslationLanguage>('en');
+
+  $effect(() => {
+    language = targetLanguage;
+  });
 
   let blockedUsers = $state<{
     blocked_id: string;

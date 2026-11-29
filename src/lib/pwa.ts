@@ -1,89 +1,97 @@
-
-export type InstallStatus =
-  | 'available'
-  | 'installed'
-  | 'unavailable';
-
-let deferredPrompt: any = null;
-
-const listeners = new Set<(status: InstallStatus) => void>();
-
-let currentStatus: InstallStatus = 'unavailable';
-
-function updateStatus(status: InstallStatus) {
-  currentStatus = status;
-
-  listeners.forEach((listener) => {
-    listener(status);
-  });
+export interface BeforeInstallPromptEvent extends Event {
+  readonly platforms: string[];
+  readonly userChoice: Promise<{
+    outcome: 'accepted' | 'dismissed';
+    platform: string;
+  }>;
+  prompt(): Promise<void>;
 }
 
-export function getInstallStatus(): InstallStatus {
-  return currentStatus;
+let deferredPrompt: BeforeInstallPromptEvent | null = null;
+const installListeners = new Set<(canInstall: boolean) => void>();
+
+function notifyInstallListeners() {
+  const available = Boolean(deferredPrompt);
+  for (const listener of installListeners) {
+    listener(available);
+  }
 }
 
-export function subscribeInstallStatus(
-  callback: (status: InstallStatus) => void
-) {
-  listeners.add(callback);
-  callback(currentStatus);
+export function isStandaloneApp(): boolean {
+  if (typeof window === 'undefined') return false;
+  const displayModeStandalone =
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(display-mode: standalone)').matches;
+  const iosStandalone =
+    'standalone' in navigator &&
+    Boolean((navigator as Navigator & { standalone?: boolean }).standalone);
+  return displayModeStandalone || iosStandalone;
+}
 
+export function canPromptInstall(): boolean {
+  return Boolean(deferredPrompt) && !isStandaloneApp();
+}
+
+export function onInstallAvailabilityChange(
+  callback: (canInstall: boolean) => void
+): () => void {
+  installListeners.add(callback);
+  callback(canPromptInstall());
   return () => {
-    listeners.delete(callback);
+    installListeners.delete(callback);
   };
 }
 
-export function initializePWA() {
-  if (typeof window === 'undefined') return;
+export function initPwaInstallPromptListener(): () => void {
+  if (typeof window === 'undefined') return () => {};
 
-  // Check if already installed
-  const isStandalone =
-    window.matchMedia('(display-mode: standalone)').matches ||
-    (window.navigator as any).standalone === true;
-
-  if (isStandalone) {
-    updateStatus('installed');
-  }
-
-  // Browser supports install prompt
-  window.addEventListener('beforeinstallprompt', (event: Event) => {
+  const handleBeforeInstallPrompt = (event: Event) => {
     event.preventDefault();
+    deferredPrompt = event as BeforeInstallPromptEvent;
+    notifyInstallListeners();
+  };
 
-    deferredPrompt = event;
-
-    updateStatus('available');
-  });
-
-  // App successfully installed
-  window.addEventListener('appinstalled', () => {
+  const handleAppInstalled = () => {
     deferredPrompt = null;
-    updateStatus('installed');
-  });
+    notifyInstallListeners();
+  };
+
+  window.addEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
+  window.addEventListener('appinstalled', handleAppInstalled);
+
+  return () => {
+    window.removeEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
+    window.removeEventListener('appinstalled', handleAppInstalled);
+  };
 }
 
-export async function installPWA(): Promise<boolean> {
+export async function promptPwaInstall(): Promise<'accepted' | 'dismissed' | 'unavailable'> {
   if (!deferredPrompt) {
-    return false;
+    return 'unavailable';
+  }
+
+  const promptEvent = deferredPrompt;
+  await promptEvent.prompt();
+  const choice = await promptEvent.userChoice;
+
+  if (choice.outcome === 'accepted') {
+    deferredPrompt = null;
+    notifyInstallListeners();
+  }
+
+  return choice.outcome;
+}
+
+export async function registerServiceWorker(
+  swPath = '/sw.js'
+): Promise<ServiceWorkerRegistration | null> {
+  if (typeof window === 'undefined' || !('serviceWorker' in navigator)) {
+    return null;
   }
 
   try {
-    const promptEvent = deferredPrompt;
-    deferredPrompt = null;
-
-    await promptEvent.prompt();
-
-    const result = await promptEvent.userChoice;
-
-    if (result?.outcome === 'accepted') {
-      updateStatus('installed');
-      return true;
-    }
-
-    updateStatus('available');
-    return false;
-  } catch (error) {
-    console.error('PWA installation failed:', error);
-    updateStatus('available');
-    return false;
+    return await navigator.serviceWorker.register(swPath, { scope: '/' });
+  } catch {
+    return null;
   }
-}
+} 

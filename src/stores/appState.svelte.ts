@@ -1,7 +1,6 @@
-import { browser } from '$app/environment';
 import type { Session, User } from '@supabase/supabase-js';
-import { supabase } from '$lib/supabase';
-import type { TranslationLanguage } from '$lib/translate';
+import { supabase } from '../lib/supabase';
+import type { TranslationLanguage } from '../lib/translate';
 
 export type ActiveTab = 'chats' | 'discover' | 'profile';
 
@@ -109,7 +108,7 @@ class AppState {
 
   setToast(msg: string | null) {
     this.statusToast = msg;
-    if (msg && browser) {
+    if (msg && typeof window !== 'undefined') {
       window.setTimeout(() => {
         if (this.statusToast === msg) {
           this.statusToast = null;
@@ -133,7 +132,7 @@ class AppState {
   }
 
   async init() {
-    if (!browser) return;
+    if (typeof window === 'undefined') return;
     this.isLoading = true;
     this.errorMessage = null;
 
@@ -356,7 +355,6 @@ class AppState {
         this.messages = [...this.messages, inserted];
       }
 
-      // Edge Function কল করে পুশ নোটিফিকেশন ট্রিগার (ব্যর্থ হলেও মেসেজ পাঠানো আটকাবে না)
       const senderName =
         this.currentProfile?.display_name ||
         this.currentProfile?.full_name ||
@@ -407,7 +405,6 @@ class AppState {
 
       let translatedText: string | undefined = data?.translatedText;
 
-      // Edge function ডিপ্লয় না থাকলে বা ফলব্যাক প্রয়োজন হলে MyMemory সরাসরি চেষ্টা
       if (error || !translatedText) {
         const url = new URL('https://api.mymemory.translated.net/get');
         url.searchParams.set('q', targetMsg.content);
@@ -457,7 +454,11 @@ class AppState {
   }
 
   async syncPushSubscriptionState() {
-    if (!browser || !('serviceWorker' in navigator) || !('PushManager' in window)) {
+    if (
+      typeof window === 'undefined' ||
+      !('serviceWorker' in navigator) ||
+      !('PushManager' in window)
+    ) {
       this.pushEnabled = false;
       return;
     }

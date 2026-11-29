@@ -1,5 +1,6 @@
 <script lang="ts">
   import { resetPassword } from '../lib/auth';
+  import { getFriendlyErrorMessage } from '../lib/error-utils';
 
   let {
     onBackToLogin
@@ -14,6 +15,8 @@
 
   async function handleSubmit(e: SubmitEvent) {
     e.preventDefault();
+    if (loading) return;
+
     errorMsg = '';
     sentMsg = '';
 
@@ -25,9 +28,13 @@
     loading = true;
     try {
       await resetPassword(email);
-      sentMsg = 'Password reset link sent! Please check your email inbox.';
-    } catch (err: any) {
-      errorMsg = err?.message || 'Could not send reset link. Please try again.';
+      sentMsg =
+        'Password reset link sent! Please check your email inbox.';
+    } catch (err) {
+      errorMsg = getFriendlyErrorMessage(
+        err,
+        'Could not send reset link. Please try again.'
+      );
     } finally {
       loading = false;
     }
@@ -89,15 +96,15 @@
     padding: 1.25rem;
     padding-top: calc(1.25rem + env(safe-area-inset-top));
     padding-bottom: calc(1.25rem + env(safe-area-inset-bottom));
-    background: var(--bg-primary, #0f172a);
-    color: var(--text-primary, #f8fafc);
+    background: var(--background, #080d18);
+    color: var(--text, #edf0f7);
   }
 
   .auth-card {
     width: 100%;
     max-width: 400px;
-    background: var(--bg-secondary, #1e293b);
-    border: 1px solid var(--border-color, rgba(255, 255, 255, 0.1));
+    background: var(--surface, #111827);
+    border: 1px solid var(--border, rgba(255, 255, 255, 0.1));
     border-radius: 16px;
     padding: 1.5rem;
     display: flex;
@@ -112,7 +119,7 @@
 
   .auth-header p {
     margin: 0;
-    color: var(--text-secondary, #94a3b8);
+    color: var(--muted, #929caf);
     font-size: 0.92rem;
   }
 
@@ -130,15 +137,15 @@
 
   .field label {
     font-size: 0.875rem;
-    font-weight: 500;
+    font-weight: 600;
   }
 
   .field input {
     width: 100%;
     padding: 0.7rem 0.85rem;
     border-radius: 10px;
-    border: 1px solid var(--border-color, rgba(255, 255, 255, 0.15));
-    background: var(--bg-input, #0f172a);
+    border: 1px solid var(--border, rgba(255, 255, 255, 0.15));
+    background: var(--surface-muted, #1a2333);
     color: inherit;
     font-size: 0.95rem;
     box-sizing: border-box;
@@ -149,10 +156,10 @@
     padding: 0.78rem 1rem;
     border: none;
     border-radius: 10px;
-    background: var(--accent, #3b82f6);
-    color: #fff;
+    background: var(--accent, #8794ff);
+    color: #080d18;
     font-size: 0.95rem;
-    font-weight: 600;
+    font-weight: 750;
     cursor: pointer;
   }
 
@@ -164,14 +171,14 @@
   .link-btn {
     background: none;
     border: none;
-    color: var(--accent, #60a5fa);
+    color: var(--accent, #8794ff);
     cursor: pointer;
     padding: 0;
   }
 
   .link-btn.inline {
     font-size: inherit;
-    font-weight: 600;
+    font-weight: 650;
   }
 
   .auth-alert {
@@ -181,21 +188,21 @@
   }
 
   .auth-alert.error {
-    background: rgba(239, 68, 68, 0.15);
+    background: var(--danger-soft, rgba(239, 68, 68, 0.15));
     border: 1px solid rgba(239, 68, 68, 0.4);
-    color: #fca5a5;
+    color: var(--danger, #ff788d);
   }
 
   .auth-alert.success {
-    background: rgba(34, 197, 94, 0.15);
+    background: var(--success-soft, rgba(34, 197, 94, 0.15));
     border: 1px solid rgba(34, 197, 94, 0.4);
-    color: #86efac;
+    color: var(--success, #54c99c);
   }
 
   .auth-footer {
     margin: 0;
     text-align: center;
     font-size: 0.9rem;
-    color: var(--text-secondary, #94a3b8);
+    color: var(--muted, #929caf);
   }
 </style>

@@ -1,4 +1,3 @@
-
 <script lang="ts">
   import { onMount } from 'svelte';
 
@@ -6,22 +5,19 @@
   import BottomNav from '../components/BottomNav.svelte';
   import Modal from '../components/Modal.svelte';
 
-  import { supabase } from '../lib/supabase';
+  import {
+    getMyAccountInfo,
+    getMyProfile,
+    updateMyProfile,
+    type PublicProfile
+  } from '../lib/profile';
+  import { getFriendlyErrorMessage } from '../lib/error-utils';
 
   interface Props {
     theme?: 'light' | 'dark';
     onNavigate?: (tab: string) => void;
     onToggleTheme?: () => void;
     onSignOut?: () => void | Promise<void>;
-  }
-
-  interface UserProfile {
-    id: string;
-    username: string;
-    full_name: string;
-    birth_year: number | null;
-    gender: string | null;
-    created_at?: string;
   }
 
   let {
@@ -31,13 +27,14 @@
     onSignOut
   }: Props = $props();
 
-  let profile = $state<UserProfile | null>(null);
+  let profile = $state<PublicProfile | null>(null);
   let email = $state('');
 
   let fullName = $state('');
   let username = $state('');
   let gender = $state('');
   let birthYear = $state('');
+  let bio = $state('');
 
   let loading = $state(true);
   let saving = $state(false);
@@ -48,6 +45,14 @@
 
   let showSignOutModal = $state(false);
 
+  function syncFormFromProfile(p: PublicProfile) {
+    fullName = p.full_name || '';
+    username = p.username || '';
+    gender = p.gender || '';
+    birthYear = p.birth_year ? String(p.birth_year) : '';
+    bio = p.bio || '';
+  }
+
   onMount(() => {
     let active = true;
 
@@ -56,41 +61,23 @@
       error = '';
 
       try {
-        const { data: authData, error: authError } =
-          await supabase.auth.getUser();
+        const [myProfile, accountInfo] = await Promise.all([
+          getMyProfile(),
+          getMyAccountInfo()
+        ]);
 
-        if (authError || !authData.user) {
-          throw new Error('Please sign in again.');
+        if (!active) return;
+
+        if (!myProfile) {
+          throw new Error('Please sign in again to view your profile.');
         }
 
-        const user = authData.user;
-
-        const { data, error: profileError } =
-          await supabase
-            .from('profiles')
-            .select('id, username, full_name, birth_year, gender, created_at')
-            .eq('id', user.id)
-            .single();
-
-        if (profileError) throw profileError;
-
-        if (!active) return;
-
-        profile = data as UserProfile;
-        email = user.email || '';
-
-        fullName = profile.full_name || '';
-        username = profile.username || '';
-        gender = profile.gender || '';
-        birthYear = profile.birth_year
-          ? String(profile.birth_year)
-          : '';
+        profile = myProfile;
+        email = accountInfo?.email || '';
+        syncFormFromProfile(myProfile);
       } catch (err) {
         if (!active) return;
-
-        error = err instanceof Error
-          ? err.message
-          : 'Could not load your profile.';
+        error = getFriendlyErrorMessage(err, 'Could not load your profile.');
       } finally {
         if (active) loading = false;
       }
@@ -105,14 +92,7 @@
 
   function startEditing() {
     if (!profile) return;
-
-    fullName = profile.full_name || '';
-    username = profile.username || '';
-    gender = profile.gender || '';
-    birthYear = profile.birth_year
-      ? String(profile.birth_year)
-      : '';
-
+    syncFormFromProfile(profile);
     error = '';
     success = '';
     editing = true;
@@ -120,14 +100,7 @@
 
   function cancelEditing() {
     if (!profile) return;
-
-    fullName = profile.full_name || '';
-    username = profile.username || '';
-    gender = profile.gender || '';
-    birthYear = profile.birth_year
-      ? String(profile.birth_year)
-      : '';
-
+    syncFormFromProfile(profile);
     editing = false;
     error = '';
   }
@@ -135,76 +108,26 @@
   async function saveProfile() {
     if (saving || !profile) return;
 
-    const cleanName = fullName.trim();
-    const cleanUsername = username.trim().toLowerCase();
-
-    if (cleanName.length < 2 || cleanName.length > 60) {
-      error = 'Name must be between 2 and 60 characters.';
-      return;
-    }
-
-    if (!/^[a-zA-Z0-9_]{3,20}$/.test(cleanUsername)) {
-      error = 'Username must be 3–20 characters and use only letters, numbers or underscores.';
-      return;
-    }
-
-    let parsedBirthYear: number | null = null;
-
-    if (birthYear.trim()) {
-      parsedBirthYear = Number(birthYear);
-
-      const currentYear = new Date().getFullYear();
-
-      if (
-        !Number.isInteger(parsedBirthYear) ||
-        parsedBirthYear < 1900 ||
-        parsedBirthYear > currentYear - 18
-      ) {
-        error = 'You must be at least 18 years old and enter a valid birth year.';
-        return;
-      }
-    }
-
-    if (!['', 'male', 'female', 'other'].includes(gender)) {
-      error = 'Please select a valid gender.';
-      return;
-    }
-
     saving = true;
     error = '';
     success = '';
 
     try {
-      const { data, error: updateError } =
-        await supabase
-          .from('profiles')
-          .update({
-            full_name: cleanName,
-            username: cleanUsername,
-            birth_year: parsedBirthYear,
-            gender: gender || null
-          })
-          .eq('id', profile.id)
-          .select('id, username, full_name, birth_year, gender, created_at')
-          .single();
+      const parsedYear = birthYear.trim() ? Number(birthYear) : null;
+      const updated = await updateMyProfile({
+        fullName,
+        username,
+        birthYear: parsedYear,
+        gender: gender || null,
+        bio
+      });
 
-      if (updateError) throw updateError;
-
-      profile = data as UserProfile;
-
-      fullName = profile.full_name;
-      username = profile.username;
-      gender = profile.gender || '';
-      birthYear = profile.birth_year
-        ? String(profile.birth_year)
-        : '';
-
+      profile = updated;
+      syncFormFromProfile(updated);
       editing = false;
       success = 'Profile updated successfully.';
     } catch (err) {
-      error = err instanceof Error
-        ? err.message
-        : 'Could not update your profile.';
+      error = getFriendlyErrorMessage(err, 'Could not update your profile.');
     } finally {
       saving = false;
     }
@@ -212,30 +135,20 @@
 
   async function handleSignOut() {
     try {
-      if (onSignOut) {
-        await onSignOut();
-      } else {
-        const { error: signOutError } =
-          await supabase.auth.signOut();
-
-        if (signOutError) throw signOutError;
-      }
-
+      await onSignOut?.();
       showSignOutModal = false;
     } catch (err) {
-      error = err instanceof Error
-        ? err.message
-        : 'Could not sign out.';
+      error = getFriendlyErrorMessage(err, 'Could not sign out.');
     }
   }
 
   const memberSince = $derived(
     profile?.created_at
-      ? new Date(profile.created_at).toLocaleDateString(
-          'en',
-          { month: 'long', year: 'numeric' }
-        )
-      : 'Connect member'
+      ? new Date(profile.created_at).toLocaleDateString('en', {
+          month: 'long',
+          year: 'numeric'
+        })
+      : 'Connect. member'
   );
 </script>
 
@@ -243,21 +156,19 @@
   <title>My Profile — Connect.</title>
   <meta
     name="description"
-    content="Manage your Connect profile and account information."
+    content="Manage your Connect. profile and account information."
   />
 </svelte:head>
 
 <div class="profile-page">
-
   <Header
     title="My Profile"
-    subtitle="Your Connect identity"
+    subtitle="Your Connect. identity"
     {theme}
     {onToggleTheme}
   />
 
   <main class="profile-content">
-
     <section class="profile-intro">
       <span class="eyebrow">YOUR IDENTITY</span>
       <h1>Your profile.</h1>
@@ -281,10 +192,7 @@
         <span></span>
         Loading your profile...
       </div>
-
     {:else if profile}
-
-      <!-- Profile identity -->
       <section class="identity-card">
         <div class="avatar">
           {profile.full_name.charAt(0).toUpperCase() || 'U'}
@@ -293,16 +201,17 @@
         <div class="identity-details">
           <h2>{profile.full_name}</h2>
           <span>@{profile.username}</span>
+          {#if profile.bio}
+            <p class="bio-preview">{profile.bio}</p>
+          {/if}
           <div class="member-label">
             <span></span>
-            Connect member
+            Connect. member
           </div>
         </div>
       </section>
 
-      <!-- Profile details -->
       <section class="profile-section">
-
         <div class="section-heading">
           <div>
             <h2>Personal information</h2>
@@ -331,13 +240,12 @@
 
         {#if editing}
           <div class="edit-form">
-
             <label for="profile-name">Full name</label>
             <input
               id="profile-name"
               type="text"
               bind:value={fullName}
-              maxlength="60"
+              maxlength="80"
               placeholder="Your full name"
             />
 
@@ -348,10 +256,19 @@
                 id="profile-username"
                 type="text"
                 bind:value={username}
-                maxlength="20"
+                maxlength="24"
                 placeholder="username"
               />
             </div>
+
+            <label for="profile-bio">Bio</label>
+            <textarea
+              id="profile-bio"
+              rows="3"
+              maxlength="240"
+              bind:value={bio}
+              placeholder="Write a short bio (up to 240 characters)"
+            ></textarea>
 
             <label for="profile-gender">Gender</label>
             <select id="profile-gender" bind:value={gender}>
@@ -388,9 +305,7 @@
                 {saving ? 'Saving...' : 'Save changes'}
               </button>
             </div>
-
           </div>
-
         {:else}
           <div class="info-list">
             <div class="info-row">
@@ -401,6 +316,11 @@
             <div class="info-row">
               <span>Username</span>
               <strong>@{profile.username}</strong>
+            </div>
+
+            <div class="info-row">
+              <span>Bio</span>
+              <strong>{profile.bio || 'No bio added yet'}</strong>
             </div>
 
             <div class="info-row">
@@ -420,12 +340,11 @@
         {/if}
       </section>
 
-      <!-- Account details -->
       <section class="profile-section">
         <div class="section-heading">
           <div>
             <h2>Account information</h2>
-            <p>Your account details.</p>
+            <p>Your private account details.</p>
           </div>
         </div>
 
@@ -450,7 +369,6 @@
         </div>
       </section>
 
-      <!-- Privacy note -->
       <section class="privacy-note">
         <div class="privacy-icon">
           <svg viewBox="0 0 24 24" fill="none">
@@ -493,11 +411,10 @@
       <button
         type="button"
         class="signout-button"
-        onclick={() => showSignOutModal = true}
+        onclick={() => (showSignOutModal = true)}
       >
         Sign out
       </button>
-
     {:else}
       <div class="loading-card">
         <strong>Profile unavailable</strong>
@@ -509,7 +426,6 @@
       <strong>Connect.</strong>
       <p>Meaningful conversations, without the noise.</p>
     </footer>
-
   </main>
 
   <BottomNav
@@ -524,9 +440,8 @@
     confirmText="Sign out"
     variant="danger"
     onConfirm={handleSignOut}
-    onCancel={() => showSignOutModal = false}
+    onCancel={() => (showSignOutModal = false)}
   />
-
 </div>
 
 <style>
@@ -608,6 +523,13 @@
     font-size: 10px;
   }
 
+  .bio-preview {
+    margin: 7px 0 0;
+    color: var(--text, #151927);
+    font-size: 11px;
+    line-height: 1.5;
+  }
+
   .member-label {
     margin-top: 9px;
     display: flex;
@@ -666,6 +588,7 @@
     font-family: inherit;
     font-size: 10px;
     font-weight: 750;
+    cursor: pointer;
   }
 
   .edit-button svg {
@@ -730,10 +653,10 @@
   }
 
   .edit-form input,
-  .edit-form select {
+  .edit-form select,
+  .edit-form textarea {
     width: 100%;
-    min-height: 41px;
-    padding: 0 11px;
+    padding: 8px 11px;
     box-sizing: border-box;
     border: 1px solid var(--border, #e8eaf0);
     border-radius: 9px;
@@ -744,8 +667,14 @@
     font-size: 11px;
   }
 
+  .edit-form input,
+  .edit-form select {
+    min-height: 41px;
+  }
+
   .edit-form input:focus,
-  .edit-form select:focus {
+  .edit-form select:focus,
+  .edit-form textarea:focus {
     border-color: var(--accent, #5265d8);
   }
 
@@ -779,6 +708,7 @@
     font-family: inherit;
     font-size: 10px;
     font-weight: 750;
+    cursor: pointer;
   }
 
   .cancel-button {
@@ -792,7 +722,7 @@
   }
 
   .form-actions button:disabled {
-    opacity: .55;
+    opacity: 0.55;
   }
 
   .privacy-note {
@@ -848,6 +778,7 @@
     font-family: inherit;
     font-size: 11px;
     font-weight: 700;
+    cursor: pointer;
   }
 
   .settings-shortcut span:last-child {
@@ -866,6 +797,7 @@
     font-family: inherit;
     font-size: 11px;
     font-weight: 800;
+    cursor: pointer;
   }
 
   .profile-footer {
@@ -924,7 +856,7 @@
     border: 2px solid var(--border, #e8eaf0);
     border-top-color: var(--accent, #5265d8);
     border-radius: 50%;
-    animation: spin .8s linear infinite;
+    animation: spin 0.8s linear infinite;
   }
 
   .loading-card strong {

@@ -1,19 +1,18 @@
-
 <script lang="ts">
   import Header from '../components/Header.svelte';
   import BottomNav from '../components/BottomNav.svelte';
   import UserCard from '../components/UserCard.svelte';
 
-  import type { MatchUser } from '../lib/matching';
+  import type { DiscoverableUser } from '../lib/discovery';
 
   interface Props {
-    users?: MatchUser[];
+    users?: DiscoverableUser[];
     loading?: boolean;
     error?: string;
     theme?: 'light' | 'dark';
     onRefresh?: () => void | Promise<void>;
-    onChat?: (user: MatchUser) => void;
-    onBlock?: (user: MatchUser) => void;
+    onChat?: (user: DiscoverableUser) => void;
+    onBlock?: (user: DiscoverableUser) => void;
     onNavigate?: (tab: string) => void;
     onToggleTheme?: () => void;
   }
@@ -35,12 +34,12 @@
   const filteredUsers = $derived(
     users.filter((user) => {
       const query = searchQuery.trim().toLowerCase();
-
       if (!query) return true;
 
       return (
         user.username.toLowerCase().includes(query) ||
-        user.full_name.toLowerCase().includes(query)
+        user.full_name.toLowerCase().includes(query) ||
+        (user.bio || '').toLowerCase().includes(query)
       );
     })
   );
@@ -70,8 +69,6 @@
   />
 
   <main class="home-content">
-
-    <!-- Welcome -->
     <section class="welcome-section">
       <div>
         <span class="eyebrow">YOUR SPACE</span>
@@ -89,11 +86,9 @@
       </div>
     </section>
 
-    <!-- Online status -->
     <section class="online-overview">
       <div class="online-info">
         <span class="online-indicator"></span>
-
         <div>
           <strong>{users.length}</strong>
           <span>people online</span>
@@ -107,11 +102,7 @@
         disabled={loading}
         aria-label="Refresh online users"
       >
-        <svg
-          class:rotating={loading}
-          viewBox="0 0 24 24"
-          fill="none"
-        >
+        <svg class:rotating={loading} viewBox="0 0 24 24" fill="none">
           <path
             d="M20 7V3M20 7H16M20 7A8 8 0 1 0 21 13"
             stroke="currentColor"
@@ -124,7 +115,6 @@
       </button>
     </section>
 
-    <!-- Search -->
     <section class="search-section">
       <label class="search-box">
         <svg viewBox="0 0 24 24" fill="none">
@@ -154,7 +144,7 @@
           <button
             type="button"
             class="clear-search"
-            onclick={() => searchQuery = ''}
+            onclick={() => (searchQuery = '')}
             aria-label="Clear search"
           >
             ×
@@ -163,7 +153,6 @@
       </label>
     </section>
 
-    <!-- Online people -->
     <section class="people-section">
       <div class="section-heading">
         <div>
@@ -185,7 +174,6 @@
           <strong>Finding people...</strong>
           <p>Checking who's available right now.</p>
         </div>
-
       {:else if error}
         <div class="state-card error-state">
           <div class="state-symbol">!</div>
@@ -195,7 +183,6 @@
             Try again
           </button>
         </div>
-
       {:else if filteredUsers.length === 0}
         <div class="state-card">
           <div class="state-symbol">
@@ -228,15 +215,12 @@
 
           <p>
             {searchQuery
-              ? 'Try another username or name.'
+              ? 'Try another username, name, or bio.'
               : 'Check back in a moment. New people may join soon.'}
           </p>
 
           {#if searchQuery}
-            <button
-              type="button"
-              onclick={() => searchQuery = ''}
-            >
+            <button type="button" onclick={() => (searchQuery = '')}>
               Clear search
             </button>
           {:else}
@@ -245,16 +229,15 @@
             </button>
           {/if}
         </div>
-
       {:else}
         <div class="user-list">
-          {#each filteredUsers as user (user.user_id)}
+          {#each filteredUsers as user (user.id)}
             <UserCard
-              userId={user.user_id}
+              userId={user.id}
               username={user.username}
               fullName={user.full_name}
-              gender={user.gender}
-              birthYear={user.birth_year}
+              gender={user.gender ?? undefined}
+              birthYear={user.birth_year ?? undefined}
               online={true}
               onChat={() => onChat?.(user)}
               onBlock={() => onBlock?.(user)}
@@ -264,7 +247,6 @@
       {/if}
     </section>
 
-    <!-- Discover shortcut -->
     <button
       type="button"
       class="discover-banner"
@@ -293,7 +275,6 @@
       <span>Connect.</span>
       <p>Good conversations begin with a simple hello.</p>
     </footer>
-
   </main>
 
   <BottomNav
@@ -407,6 +388,7 @@
     font-family: inherit;
     font-size: 10px;
     font-weight: 700;
+    cursor: pointer;
   }
 
   .refresh-button svg {
@@ -464,6 +446,7 @@
     background: transparent;
     color: var(--muted, #858b9b);
     font-size: 20px;
+    cursor: pointer;
   }
 
   .people-section {
@@ -566,6 +549,7 @@
     font-family: inherit;
     font-size: 11px;
     font-weight: 750;
+    cursor: pointer;
   }
 
   .error-state .state-symbol {

@@ -5,24 +5,18 @@
   import BottomNav from '../components/BottomNav.svelte';
   import Modal from '../components/Modal.svelte';
 
-  import {
-    getGenderPreference,
-    saveGenderPreference,
-    type GenderFilter
-  } from '../lib/matching';
-
-  import {
-    getBlockedUsers,
-    unblockUser
-  } from '../lib/blocks';
-
+  import { getCurrentUser } from '../lib/auth';
   import { supabase } from '../lib/supabase';
-
+  import type { GenderFilterOption } from '../lib/discovery';
   import {
-    clearAllChatHistory
-  } from '../lib/database';
+    getPushPermissionState,
+    subscribeToPushNotifications,
+    unsubscribeFromPushNotifications,
+    type PushPermissionState
+  } from '../lib/notifications';
+  import { getFriendlyErrorMessage } from '../lib/error-utils';
 
-  import type { TranslationLanguage } from '../lib/translation';
+  type TranslationLanguage = 'bn' | 'en' | 'hi' | 'ar' | 'es';
 
   interface Props {
     theme?: 'light' | 'dark';
@@ -44,29 +38,32 @@
     onSignOut
   }: Props = $props();
 
-  let genderFilter = $state<GenderFilter>('all');
+  const GENDER_PREF_STORAGE_KEY = 'connect_gender_filter_v1';
+
+  let genderFilter = $state<GenderFilterOption>('all');
   let language = $state<TranslationLanguage>('en');
+  let pushPermission = $state<PushPermissionState>('default');
+  let pushSubscribed = $state(false);
+  let pushBusy = $state(false);
 
   $effect(() => {
     language = targetLanguage;
   });
 
   let blockedUsers = $state<{
+    id: string;
     blocked_id: string;
     created_at: string;
   }[]>([]);
 
   let loading = $state(true);
-  let saving = $state(false);
   let error = $state('');
   let success = $state('');
 
   let showSignOutModal = $state(false);
-  let showClearModal = $state(false);
-  let selectedBlockedId = $state('');
   let actionLoading = $state(false);
 
-  const genderOptions = [
+  const genderOptions: { value: GenderFilterOption; label: string }[] = [
     { value: 'all', label: 'Everyone' },
     { value: 'male', label: 'Male' },
     { value: 'female', label: 'Female' },
@@ -78,20 +75,11 @@
     value: TranslationLanguage;
     label: string;
   }[] = [
-    { value: 'en', label: 'English' },
-    { value: 'bn', label: 'Bengali' },
-    { value: 'hi', label: 'Hindi' },
-    { value: 'ur', label: 'Urdu' },
-    { value: 'ar', label: 'Arabic' },
-    { value: 'es', label: 'Spanish' },
-    { value: 'fr', label: 'French' },
-    { value: 'de', label: 'German' },
-    { value: 'pt', label: 'Portuguese' },
-    { value: 'tl', label: 'Filipino' },
-    { value: 'id', label: 'Indonesian' },
-    { value: 'ja', label: 'Japanese' },
-    { value: 'ko', label: 'Korean' },
-    { value: 'zh', label: 'Chinese' }
+    { value: 'bn', label: 'Bengali (BN)' },
+    { value: 'en', label: 'English (EN)' },
+    { value: 'hi', label: 'Hindi (HI)' },
+    { value: 'ar', label: 'Arabic (AR)' },
+    { value: 'es', label: 'Spanish (ES)' }
   ];
 
   onMount(() => {
@@ -102,21 +90,41 @@
       error = '';
 
       try {
-        const [preference, blocked] = await Promise.all([
-          getGenderPreference(),
-          getBlockedUsers()
-        ]);
+        const savedFilter = localStorage.getItem(GENDER_PREF_STORAGE_KEY) as GenderFilterOption | null;
+        if (savedFilter && ['all', 'male', 'female', 'other', 'opposite'].includes(savedFilter)) {
+          genderFilter = savedFilter;
+        }
 
-        if (!active) return;
+        pushPermission = getPushPermissionState();
 
-        genderFilter = preference;
-        blockedUsers = blocked;
+        const user = await getCurrentUser();
+        if (user) {
+          const [blockedRes, subRes] = await Promise.all([
+            supabase
+              .from('blocked_users')
+              .select('id, blocked_id, created_at')
+              .eq('blocker_id', user.id)
+              .order('created_at', { ascending: false }),
+            supabase
+              .from('push_subscriptions')
+              .select('id')
+              .eq('user_id', user.id)
+              .limit(1)
+          ]);
+
+          if (!active) return;
+
+          if (!blockedRes.error && blockedRes.data) {
+            blockedUsers = blockedRes.data;
+          }
+
+          if (!subRes.error && subRes.data && subRes.data.length > 0 && pushPermission === 'granted') {
+            pushSubscribed = true;
+          }
+        }
       } catch (err) {
         if (!active) return;
-
-        error = err instanceof Error
-          ? err.message
-          : 'Could not load settings.';
+        error = getFriendlyErrorMessage(err, 'Could not load settings.');
       } finally {
         if (active) loading = false;
       }
@@ -129,28 +137,14 @@
     };
   });
 
-  async function updateGender(value: GenderFilter) {
-    if (saving || value === genderFilter) return;
-
-    const previous = genderFilter;
-
+  function updateGender(value: GenderFilterOption) {
     genderFilter = value;
-    saving = true;
-    error = '';
-    success = '';
-
     try {
-      await saveGenderPreference(value);
-      success = 'Matching preference updated.';
-    } catch (err) {
-      genderFilter = previous;
-
-      error = err instanceof Error
-        ? err.message
-        : 'Could not save your preference.';
-    } finally {
-      saving = false;
+      localStorage.setItem(GENDER_PREF_STORAGE_KEY, value);
+    } catch {
+      // Ignore storage error
     }
+    success = 'Matching preference updated.';
   }
 
   function updateLanguage(value: string) {
@@ -161,55 +155,61 @@
 
   function updateTheme(value: 'light' | 'dark') {
     if (value === theme) return;
-
     onThemeChange?.(value);
-
     if (!onThemeChange) {
       onToggleTheme?.();
     }
-
     success = 'Appearance updated.';
   }
 
-  async function handleUnblock(userId: string) {
-    if (actionLoading) return;
+  async function togglePushNotifications() {
+    if (pushBusy) return;
+    pushBusy = true;
+    error = '';
+    success = '';
 
+    try {
+      if (pushSubscribed) {
+        await unsubscribeFromPushNotifications();
+        pushSubscribed = false;
+        success = 'Push notifications disabled.';
+      } else {
+        const enabled = await subscribeToPushNotifications();
+        pushPermission = getPushPermissionState();
+        pushSubscribed = enabled;
+        success = enabled
+          ? 'Push notifications enabled for new messages.'
+          : 'Notification permission was not granted.';
+      }
+    } catch (err) {
+      error = getFriendlyErrorMessage(err, 'Could not update push notification setting.');
+    } finally {
+      pushBusy = false;
+    }
+  }
+
+  async function handleUnblock(blockedUserId: string) {
+    if (actionLoading) return;
     actionLoading = true;
     error = '';
     success = '';
 
     try {
-      await unblockUser(userId);
+      const user = await getCurrentUser();
+      if (!user) throw new Error('Please sign in again.');
 
-      blockedUsers = blockedUsers.filter(
-        item => item.blocked_id !== userId
-      );
+      const { error: delError } = await supabase
+        .from('blocked_users')
+        .delete()
+        .eq('blocker_id', user.id)
+        .eq('blocked_id', blockedUserId);
 
-      selectedBlockedId = '';
+      if (delError) throw delError;
+
+      blockedUsers = blockedUsers.filter((item) => item.blocked_id !== blockedUserId);
       success = 'User unblocked.';
     } catch (err) {
-      error = err instanceof Error
-        ? err.message
-        : 'Could not unblock this user.';
-    } finally {
-      actionLoading = false;
-    }
-  }
-
-  async function handleClearHistory() {
-    if (actionLoading) return;
-
-    actionLoading = true;
-    error = '';
-
-    try {
-      await clearAllChatHistory();
-      showClearModal = false;
-      success = 'Local chat history cleared.';
-    } catch (err) {
-      error = err instanceof Error
-        ? err.message
-        : 'Could not clear chat history.';
+      error = getFriendlyErrorMessage(err, 'Could not unblock this user.');
     } finally {
       actionLoading = false;
     }
@@ -217,25 +217,14 @@
 
   async function handleSignOut() {
     if (actionLoading) return;
-
     actionLoading = true;
     error = '';
 
     try {
-      if (onSignOut) {
-        await onSignOut();
-      } else {
-        const { error: signOutError } =
-          await supabase.auth.signOut();
-
-        if (signOutError) throw signOutError;
-      }
-
+      await onSignOut?.();
       showSignOutModal = false;
     } catch (err) {
-      error = err instanceof Error
-        ? err.message
-        : 'Could not sign out.';
+      error = getFriendlyErrorMessage(err, 'Could not sign out.');
     } finally {
       actionLoading = false;
     }
@@ -247,20 +236,18 @@
 </svelte:head>
 
 <div class="settings-page">
-
   <Header
     title="Settings"
-    subtitle="Make Connect yours"
+    subtitle="Make Connect. yours"
     {theme}
     {onToggleTheme}
   />
 
   <main class="settings-content">
-
     <section class="settings-intro">
       <span class="eyebrow">PERSONALIZATION</span>
       <h1>Your preferences.</h1>
-      <p>Manage your experience and privacy.</p>
+      <p>Manage your experience, notifications, and privacy.</p>
     </section>
 
     {#if error}
@@ -281,12 +268,10 @@
         Loading your settings...
       </div>
     {:else}
-
-      <!-- Appearance -->
       <section class="settings-section">
         <div class="section-title">
           <h2>Appearance</h2>
-          <p>Choose how Connect looks.</p>
+          <p>Choose how Connect. looks.</p>
         </div>
 
         <div class="theme-options">
@@ -322,7 +307,31 @@
         </div>
       </section>
 
-      <!-- Matching -->
+      <section class="settings-section">
+        <div class="section-title">
+          <h2>Notifications</h2>
+          <p>Receive alerts when someone messages you.</p>
+        </div>
+
+        <div class="push-row">
+          <div>
+            <strong>Web Push Alerts</strong>
+            <p>
+              Status: {pushPermission === 'unsupported' ? 'Unsupported on device' : pushPermission}
+            </p>
+          </div>
+
+          <button
+            type="button"
+            class="push-toggle-btn"
+            disabled={pushBusy || pushPermission === 'unsupported'}
+            onclick={togglePushNotifications}
+          >
+            {pushBusy ? 'Updating...' : pushSubscribed ? 'Disable' : 'Enable'}
+          </button>
+        </div>
+      </section>
+
       <section class="settings-section">
         <div class="section-title">
           <h2>Matching preferences</h2>
@@ -336,31 +345,25 @@
         <select
           id="gender-filter"
           value={genderFilter}
-          disabled={saving}
           onchange={(event) =>
-            updateGender(event.currentTarget.value as GenderFilter)}
+            updateGender(event.currentTarget.value as GenderFilterOption)}
         >
-          {#each genderOptions as option}
+          {#each genderOptions as option (option.value)}
             <option value={option.value}>
               {option.label}
             </option>
           {/each}
         </select>
 
-        {#if saving}
-          <span class="field-hint">Saving preference...</span>
-        {:else}
-          <span class="field-hint">
-            Your preference is used when discovering online people.
-          </span>
-        {/if}
+        <span class="field-hint">
+          Your preference is used when discovering and matching online people.
+        </span>
       </section>
 
-      <!-- Translation -->
       <section class="settings-section">
         <div class="section-title">
           <h2>Translation</h2>
-          <p>Choose the language for translated messages.</p>
+          <p>Choose the default language for translated messages.</p>
         </div>
 
         <label class="field-label" for="translation-language">
@@ -370,10 +373,9 @@
         <select
           id="translation-language"
           value={language}
-          onchange={(event) =>
-            updateLanguage(event.currentTarget.value)}
+          onchange={(event) => updateLanguage(event.currentTarget.value)}
         >
-          {#each languageOptions as option}
+          {#each languageOptions as option (option.value)}
             <option value={option.value}>
               {option.label}
             </option>
@@ -381,11 +383,10 @@
         </select>
 
         <span class="field-hint">
-          Translation is optional and available from individual messages.
+          Translation is optional and available directly inside messages.
         </span>
       </section>
 
-      <!-- Blocked users -->
       <section class="settings-section">
         <div class="section-title">
           <h2>Blocked users</h2>
@@ -404,7 +405,7 @@
 
                 <div class="blocked-info">
                   <strong>Blocked account</strong>
-                  <span>Unavailable in conversations</span>
+                  <span>Unavailable in discovery and chat</span>
                 </div>
 
                 <button
@@ -421,59 +422,16 @@
         {/if}
       </section>
 
-      <!-- Privacy -->
-      <section class="settings-section">
-        <div class="section-title">
-          <h2>Privacy & data</h2>
-          <p>Understand how your information is handled.</p>
-        </div>
-
-        <div class="privacy-card">
-          <div class="privacy-icon">24h</div>
-          <div>
-            <strong>Temporary chat history</strong>
-            <p>
-              Your local chat history is designed to expire
-              after 24 hours.
-            </p>
-          </div>
-        </div>
-
-        <div class="privacy-card">
-          <div class="privacy-icon">↔</div>
-          <div>
-            <strong>Private conversations</strong>
-            <p>
-              Only the conversation participants should be able
-              to access their messages under the current access rules.
-            </p>
-          </div>
-        </div>
-
-        <button
-          type="button"
-          class="danger-row"
-          onclick={() => showClearModal = true}
-        >
-          <span>
-            <strong>Clear local chat history</strong>
-            <small>Delete saved messages from this device.</small>
-          </span>
-          <span>›</span>
-        </button>
-      </section>
-
-      <!-- Account -->
       <section class="settings-section account-section">
         <div class="section-title">
           <h2>Account</h2>
-          <p>Manage your Connect session.</p>
+          <p>Manage your Connect. session.</p>
         </div>
 
         <button
           type="button"
           class="signout-button"
-          onclick={() => showSignOutModal = true}
+          onclick={() => (showSignOutModal = true)}
         >
           <svg viewBox="0 0 24 24" fill="none">
             <path
@@ -487,7 +445,6 @@
           Sign out
         </button>
       </section>
-
     {/if}
 
     <footer class="settings-footer">
@@ -495,11 +452,10 @@
       <p>Meaningful conversations, without the noise.</p>
       <span>Version 1.0.0</span>
     </footer>
-
   </main>
 
   <BottomNav
-    activeTab="profile"
+    activeTab="settings"
     onNavigate={(tab) => onNavigate?.(tab)}
   />
 
@@ -511,20 +467,8 @@
     variant="danger"
     loading={actionLoading}
     onConfirm={handleSignOut}
-    onCancel={() => showSignOutModal = false}
+    onCancel={() => (showSignOutModal = false)}
   />
-
-  <Modal
-    open={showClearModal}
-    title="Clear local chat history?"
-    description="All locally saved messages on this device will be permanently deleted."
-    confirmText="Clear history"
-    variant="danger"
-    loading={actionLoading}
-    onConfirm={handleClearHistory}
-    onCancel={() => showClearModal = false}
-  />
-
 </div>
 
 <style>
@@ -608,6 +552,7 @@
     color: var(--text, #151927);
     text-align: left;
     font-family: inherit;
+    cursor: pointer;
   }
 
   .theme-options button.active {
@@ -661,6 +606,39 @@
     color: var(--accent, #5265d8);
     font-size: 12px;
     font-weight: 800;
+  }
+
+  .push-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
+  .push-row strong {
+    font-size: 11px;
+  }
+
+  .push-row p {
+    margin: 4px 0 0;
+    color: var(--muted, #858b9b);
+    font-size: 9px;
+  }
+
+  .push-toggle-btn {
+    padding: 8px 13px;
+    border: 0;
+    border-radius: 9px;
+    background: var(--accent-soft, #edf0ff);
+    color: var(--accent, #5265d8);
+    font-size: 10px;
+    font-weight: 750;
+    cursor: pointer;
+  }
+
+  .push-toggle-btn:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
   }
 
   .field-label {
@@ -759,76 +737,11 @@
     color: var(--accent, #5265d8);
     font-size: 9px;
     font-weight: 750;
+    cursor: pointer;
   }
 
   .unblock-button:disabled {
-    opacity: .5;
-  }
-
-  .privacy-card {
-    display: flex;
-    align-items: flex-start;
-    gap: 11px;
-    margin-bottom: 12px;
-  }
-
-  .privacy-icon {
-    width: 35px;
-    height: 35px;
-    flex-shrink: 0;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    border-radius: 10px;
-    background: var(--accent-soft, #edf0ff);
-    color: var(--accent, #5265d8);
-    font-size: 10px;
-    font-weight: 800;
-  }
-
-  .privacy-card strong {
-    font-size: 10px;
-  }
-
-  .privacy-card p {
-    margin: 5px 0 0;
-    color: var(--muted, #858b9b);
-    font-size: 9px;
-    line-height: 1.6;
-  }
-
-  .danger-row {
-    width: 100%;
-    margin-top: 6px;
-    padding: 12px 0 0;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    border: 0;
-    border-top: 1px solid var(--border, #e8eaf0);
-    background: transparent;
-    color: var(--danger, #e34e65);
-    text-align: left;
-    font-family: inherit;
-  }
-
-  .danger-row span:first-child {
-    display: flex;
-    flex-direction: column;
-    gap: 5px;
-  }
-
-  .danger-row strong {
-    font-size: 10px;
-  }
-
-  .danger-row small {
-    color: var(--muted, #858b9b);
-    font-size: 9px;
-  }
-
-  .danger-row > span:last-child {
-    font-size: 20px;
+    opacity: 0.5;
   }
 
   .signout-button {
@@ -846,6 +759,7 @@
     font-family: inherit;
     font-size: 11px;
     font-weight: 800;
+    cursor: pointer;
   }
 
   .signout-button svg {
@@ -909,7 +823,7 @@
     border: 2px solid var(--border, #e8eaf0);
     border-top-color: var(--accent, #5265d8);
     border-radius: 50%;
-    animation: spin .8s linear infinite;
+    animation: spin 0.8s linear infinite;
   }
 
   @keyframes spin {

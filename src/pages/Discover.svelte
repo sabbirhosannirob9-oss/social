@@ -1,4 +1,3 @@
-
 <script lang="ts">
   import { onMount } from 'svelte';
 
@@ -7,28 +6,32 @@
   import UserCard from '../components/UserCard.svelte';
   import Modal from '../components/Modal.svelte';
 
-  import type { OnlineUser } from '../lib/presence';
-
+  import type { GenderOption } from '../lib/auth';
+  import type { PresenceMeta } from '../lib/presence';
   import {
-    findMatches,
-    findRandomMatch,
-    getGenderPreference,
-    saveGenderPreference,
-    type GenderFilter,
-    type MatchUser
-  } from '../lib/matching';
+    fetchOnlineDiscoverableUsers,
+    type DiscoverableUser,
+    type GenderFilterOption
+  } from '../lib/discovery';
+  import { findRandomMatch } from '../lib/matching';
+  import { createManagedController } from '../lib/lifecycle';
+  import { getFriendlyErrorMessage, isAbortError } from '../lib/error-utils';
 
   interface Props {
-    onlineUsers?: OnlineUser[];
+    onlineUsers?: string[];
+    presenceMetaByUser?: Record<string, PresenceMeta>;
+    currentUserGender?: GenderOption | null;
     theme?: 'light' | 'dark';
-    onChat?: (user: MatchUser) => void;
-    onBlock?: (user: MatchUser) => void;
+    onChat?: (user: DiscoverableUser) => void;
+    onBlock?: (user: DiscoverableUser) => void;
     onNavigate?: (tab: string) => void;
     onToggleTheme?: () => void;
   }
 
   let {
     onlineUsers = [],
+    presenceMetaByUser = {},
+    currentUserGender = null,
     theme = 'light',
     onChat,
     onBlock,
@@ -36,20 +39,21 @@
     onToggleTheme
   }: Props = $props();
 
-  let filter = $state<GenderFilter>('all');
-  let users = $state<MatchUser[]>([]);
+  const GENDER_PREF_STORAGE_KEY = 'connect_gender_filter_v1';
+
+  let filter = $state<GenderFilterOption>('all');
+  let users = $state<DiscoverableUser[]>([]);
   let searchQuery = $state('');
 
   let loading = $state(true);
-  let savingFilter = $state(false);
   let matching = $state(false);
   let error = $state('');
 
-  let selectedMatch = $state<MatchUser | null>(null);
+  let selectedMatch = $state<DiscoverableUser | null>(null);
   let showMatchModal = $state(false);
 
   const filters: {
-    value: GenderFilter;
+    value: GenderFilterOption;
     label: string;
   }[] = [
     { value: 'all', label: 'Everyone' },
@@ -60,129 +64,135 @@
   ];
 
   const filteredUsers = $derived(
-    users.filter(user => {
+    users.filter((user) => {
       const query = searchQuery.trim().toLowerCase();
-
       if (!query) return true;
 
       return (
         user.username.toLowerCase().includes(query) ||
-        user.full_name.toLowerCase().includes(query)
+        user.full_name.toLowerCase().includes(query) ||
+        (user.bio || '').toLowerCase().includes(query)
       );
     })
   );
 
-  async function refreshUsers() {
-    loading = true;
+  let matchController: ReturnType<typeof createManagedController> | null = null;
+
+  async function refreshUsers(showSpinner = false) {
+    if (showSpinner) loading = true;
     error = '';
 
     try {
-      users = await findMatches(onlineUsers, filter);
+      users = await fetchOnlineDiscoverableUsers({
+        onlineUserIds: onlineUsers,
+        presenceMetaByUser,
+        genderFilter: filter,
+        currentUserGender,
+        limit: 60
+      });
     } catch (err) {
-      error = err instanceof Error
-        ? err.message
-        : 'Could not find people.';
+      if (!isAbortError(err)) {
+        error = getFriendlyErrorMessage(err, 'Could not find people.');
+      }
     } finally {
       loading = false;
     }
   }
 
-  async function changeFilter(value: GenderFilter) {
-    if (savingFilter || filter === value) return;
-
-    const previousFilter = filter;
-
+  function changeFilter(value: GenderFilterOption) {
+    if (filter === value) return;
     filter = value;
-    savingFilter = true;
-    error = '';
-
     try {
-      await saveGenderPreference(value);
-      await refreshUsers();
-    } catch (err) {
-      filter = previousFilter;
-
-      error = err instanceof Error
-        ? err.message
-        : 'Could not update your preferences.';
-    } finally {
-      savingFilter = false;
+      localStorage.setItem(GENDER_PREF_STORAGE_KEY, value);
+    } catch {
+      // Ignore storage error
     }
+    void refreshUsers(true);
+  }
+
+  function cancelRandomMatch() {
+    if (matchController) {
+      const ctrl = matchController;
+      matchController = null;
+      void ctrl.dispose();
+    }
+    matching = false;
   }
 
   async function startRandomMatch() {
-    if (matching) return;
+    if (matching) {
+      cancelRandomMatch();
+      return;
+    }
 
     matching = true;
     error = '';
 
-    try {
-      const match = await findRandomMatch(
-        onlineUsers,
-        filter
-      );
+    const ctrl = createManagedController();
+    matchController = ctrl;
 
-      if (!match) {
-        error = 'No suitable people are online right now. Try again later.';
+    try {
+      const result = await findRandomMatch({
+        onlineUserIds: onlineUsers,
+        presenceMetaByUser,
+        genderFilter: filter,
+        currentUserGender,
+        signal: ctrl.signal
+      });
+
+      if (ctrl.signal.aborted) return;
+
+      if (!result.match) {
+        error =
+          result.reason === 'no_online_users'
+            ? 'No one else is online right now. Try again shortly.'
+            : 'No matching people found for your selected filter.';
         return;
       }
 
-      selectedMatch = match;
+      selectedMatch = result.match;
       showMatchModal = true;
     } catch (err) {
-      error = err instanceof Error
-        ? err.message
-        : 'Random matching failed.';
+      if (!isAbortError(err)) {
+        error = getFriendlyErrorMessage(err, 'Random matching failed.');
+      }
     } finally {
+      if (matchController === ctrl) {
+        matchController = null;
+      }
       matching = false;
     }
   }
 
   function openSelectedMatch() {
     if (!selectedMatch) return;
-
     const user = selectedMatch;
-
     selectedMatch = null;
     showMatchModal = false;
-
     onChat?.(user);
   }
 
   onMount(() => {
-    let active = true;
-
-    async function initialize() {
-      try {
-        const preference = await getGenderPreference();
-
-        if (!active) return;
-
-        filter = preference;
-      } catch {
-        // Use the default filter if preferences are unavailable.
+    try {
+      const saved = localStorage.getItem(GENDER_PREF_STORAGE_KEY) as GenderFilterOption | null;
+      if (saved && ['all', 'male', 'female', 'other', 'opposite'].includes(saved)) {
+        filter = saved;
       }
-
-      if (active) {
-        await refreshUsers();
-      }
+    } catch {
+      // Ignore storage error
     }
 
-    void initialize();
+    void refreshUsers(true);
 
     return () => {
-      active = false;
+      cancelRandomMatch();
     };
   });
 
   $effect(() => {
     onlineUsers;
-    filter;
-
-    // The parent supplies the latest online presence list.
-    if (!loading) {
-      void refreshUsers();
-    }
+    currentUserGender;
+    void refreshUsers(false);
   });
 </script>
 
@@ -195,7 +205,6 @@
 </svelte:head>
 
 <div class="discover-page">
-
   <Header
     title="Discover"
     subtitle="Find your next conversation"
@@ -204,8 +213,6 @@
   />
 
   <main class="discover-content">
-
-    <!-- Intro -->
     <section class="discover-intro">
       <span class="eyebrow">EXPLORE CONNECTIONS</span>
       <h1>Someone new,<br />a new conversation.</h1>
@@ -215,7 +222,6 @@
       </p>
     </section>
 
-    <!-- Random match -->
     <section class="random-card">
       <div class="random-content">
         <span class="random-label">QUICK CONNECTION</span>
@@ -224,27 +230,39 @@
           Find a random person who is online and ready to chat.
         </p>
 
-        <button
-          type="button"
-          class="random-button"
-          onclick={startRandomMatch}
-          disabled={matching || loading || users.length === 0}
-        >
+        <div class="random-actions">
+          <button
+            type="button"
+            class="random-button"
+            onclick={startRandomMatch}
+            disabled={loading || onlineUsers.length === 0}
+          >
+            {#if matching}
+              Finding someone...
+            {:else}
+              <svg viewBox="0 0 24 24" fill="none">
+                <path
+                  d="M4 7H8L16 17H20M17 14L20 17L17 20M4 17H8L11 13M13 11L16 7H20M17 4L20 7L17 10"
+                  stroke="currentColor"
+                  stroke-width="1.7"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                />
+              </svg>
+              Find a random match
+            {/if}
+          </button>
+
           {#if matching}
-            Finding someone...
-          {:else}
-            <svg viewBox="0 0 24 24" fill="none">
-              <path
-                d="M4 7H8L16 17H20M17 14L20 17L17 20M4 17H8L11 13M13 11L16 7H20M17 4L20 7L17 10"
-                stroke="currentColor"
-                stroke-width="1.7"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-              />
-            </svg>
-            Find a random match
+            <button
+              type="button"
+              class="cancel-match-button"
+              onclick={cancelRandomMatch}
+            >
+              Cancel
+            </button>
           {/if}
-        </button>
+        </div>
       </div>
 
       <div class="random-art">
@@ -276,25 +294,19 @@
       </div>
     </section>
 
-    <!-- Filters -->
     <section class="filter-section">
       <div class="section-heading">
         <div>
           <h2>Preferences</h2>
           <p>Choose who you would like to meet.</p>
         </div>
-
-        {#if savingFilter}
-          <span class="saving-label">Saving...</span>
-        {/if}
       </div>
 
       <div class="filter-options">
-        {#each filters as item}
+        {#each filters as item (item.value)}
           <button
             type="button"
             class:active={filter === item.value}
-            disabled={savingFilter}
             onclick={() => changeFilter(item.value)}
           >
             {item.label}
@@ -308,13 +320,11 @@
       </p>
     </section>
 
-    <!-- People -->
     <section class="people-section">
-
       <div class="section-heading">
         <div>
           <h2>Available people</h2>
-          <p>{users.length} matching people online</p>
+          <p>{filteredUsers.length} matching people online</p>
         </div>
 
         <span class="online-badge">
@@ -343,14 +353,14 @@
         <input
           type="search"
           bind:value={searchQuery}
-          placeholder="Search by name or username..."
+          placeholder="Search by name, username, or bio..."
           aria-label="Search people"
         />
 
         {#if searchQuery}
           <button
             type="button"
-            onclick={() => searchQuery = ''}
+            onclick={() => (searchQuery = '')}
             aria-label="Clear search"
           >
             ×
@@ -364,16 +374,14 @@
           <strong>Discovering people...</strong>
           <p>Finding available connections.</p>
         </div>
-
-      {:else if error && users.length === 0}
+      {:else if error && filteredUsers.length === 0}
         <div class="empty-state error-state">
           <strong>Something went wrong</strong>
           <p>{error}</p>
-          <button type="button" onclick={refreshUsers}>
+          <button type="button" onclick={() => void refreshUsers(true)}>
             Try again
           </button>
         </div>
-
       {:else if filteredUsers.length === 0}
         <div class="empty-state">
           <div class="empty-icon">
@@ -407,31 +415,24 @@
           </p>
 
           {#if searchQuery}
-            <button
-              type="button"
-              onclick={() => searchQuery = ''}
-            >
+            <button type="button" onclick={() => (searchQuery = '')}>
               Clear search
             </button>
           {:else}
-            <button
-              type="button"
-              onclick={refreshUsers}
-            >
+            <button type="button" onclick={() => void refreshUsers(true)}>
               Refresh
             </button>
           {/if}
         </div>
-
       {:else}
         <div class="user-list">
-          {#each filteredUsers as user (user.user_id)}
+          {#each filteredUsers as user (user.id)}
             <UserCard
-              userId={user.user_id}
+              userId={user.id}
               username={user.username}
               fullName={user.full_name}
-              gender={user.gender}
-              birthYear={user.birth_year}
+              gender={user.gender ?? undefined}
+              birthYear={user.birth_year ?? undefined}
               online={true}
               onChat={() => onChat?.(user)}
               onBlock={() => onBlock?.(user)}
@@ -439,10 +440,9 @@
           {/each}
         </div>
       {/if}
-
     </section>
 
-    {#if error && users.length > 0}
+    {#if error && filteredUsers.length > 0}
       <div class="inline-error" role="alert">
         {error}
       </div>
@@ -452,7 +452,6 @@
       <strong>Connect.</strong>
       <p>Every connection starts somewhere.</p>
     </footer>
-
   </main>
 
   <BottomNav
@@ -474,7 +473,6 @@
       selectedMatch = null;
     }}
   />
-
 </div>
 
 <style>
@@ -535,11 +533,11 @@
   .random-content {
     position: relative;
     z-index: 2;
-    max-width: 270px;
+    max-width: 290px;
   }
 
   .random-label {
-    color: rgba(255,255,255,.72);
+    color: rgba(255, 255, 255, 0.72);
     font-size: 8px;
     font-weight: 800;
     letter-spacing: 1.4px;
@@ -549,20 +547,26 @@
     margin: 9px 0 6px;
     font-size: 20px;
     font-weight: 800;
-    letter-spacing: -.5px;
+    letter-spacing: -0.5px;
   }
 
   .random-content p {
-    max-width: 235px;
+    max-width: 245px;
     margin: 0;
-    color: rgba(255,255,255,.8);
+    color: rgba(255, 255, 255, 0.8);
     font-size: 10px;
     line-height: 1.6;
   }
 
+  .random-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-top: 15px;
+  }
+
   .random-button {
     min-height: 37px;
-    margin-top: 15px;
     padding: 0 12px;
     display: inline-flex;
     align-items: center;
@@ -575,6 +579,7 @@
     font-family: inherit;
     font-size: 10px;
     font-weight: 800;
+    cursor: pointer;
   }
 
   .random-button svg {
@@ -583,7 +588,19 @@
   }
 
   .random-button:disabled {
-    opacity: .55;
+    opacity: 0.55;
+  }
+
+  .cancel-match-button {
+    min-height: 37px;
+    padding: 0 11px;
+    border: 1px solid rgba(255, 255, 255, 0.45);
+    border-radius: 9px;
+    background: rgba(255, 255, 255, 0.14);
+    color: #ffffff;
+    font-size: 10px;
+    font-weight: 750;
+    cursor: pointer;
   }
 
   .random-art {
@@ -596,12 +613,12 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    color: rgba(255,255,255,.9);
+    color: rgba(255, 255, 255, 0.9);
   }
 
   .orbit {
     position: absolute;
-    border: 1px solid rgba(255,255,255,.17);
+    border: 1px solid rgba(255, 255, 255, 0.17);
     border-radius: 50%;
   }
 
@@ -622,7 +639,7 @@
     align-items: center;
     justify-content: center;
     border-radius: 17px;
-    background: rgba(255,255,255,.14);
+    background: rgba(255, 255, 255, 0.14);
     backdrop-filter: blur(5px);
   }
 
@@ -656,12 +673,6 @@
     font-size: 10px;
   }
 
-  .saving-label {
-    color: var(--accent, #5265d8);
-    font-size: 9px;
-    font-weight: 700;
-  }
-
   .filter-options {
     display: flex;
     flex-wrap: wrap;
@@ -678,16 +689,13 @@
     font-family: inherit;
     font-size: 10px;
     font-weight: 700;
+    cursor: pointer;
   }
 
   .filter-options button.active {
     border-color: var(--accent, #5265d8);
     background: var(--accent-soft, #edf0ff);
     color: var(--accent, #5265d8);
-  }
-
-  .filter-options button:disabled {
-    opacity: .55;
   }
 
   .filter-note {
@@ -707,7 +715,7 @@
     color: var(--success, #20ad79);
     font-size: 8px;
     font-weight: 800;
-    letter-spacing: .5px;
+    letter-spacing: 0.5px;
   }
 
   .online-badge span {
@@ -755,6 +763,7 @@
     background: transparent;
     color: var(--muted, #858b9b);
     font-size: 19px;
+    cursor: pointer;
   }
 
   .user-list {
@@ -816,6 +825,7 @@
     color: var(--accent, #5265d8);
     font-size: 10px;
     font-weight: 750;
+    cursor: pointer;
   }
 
   .error-state {
@@ -829,7 +839,7 @@
     border: 2px solid var(--border, #e8eaf0);
     border-top-color: var(--accent, #5265d8);
     border-radius: 50%;
-    animation: spin .8s linear infinite;
+    animation: spin 0.8s linear infinite;
   }
 
   .inline-error {
